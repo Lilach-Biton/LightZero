@@ -133,6 +133,7 @@ class PushLightZeroEnv(BaseEnv):
             total_pixels_in_cell=float(total_pixels_in_cell),
             stochasticity=bool(self._cfg.stochasticity),
             grid_size=self.grid_size,
+            action_prune=False,  # Set to True to enable dynamic action pruning
         )
 
         self.total_num_actions = len(self.push_env.action_space)
