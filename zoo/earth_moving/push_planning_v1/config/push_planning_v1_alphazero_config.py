@@ -1,20 +1,31 @@
 from easydict import EasyDict
+import os
 
 # ==============================================================
 # Most frequently changed parameters
 # ==============================================================
-# collector_env_num = 8
-collector_env_num = 4
-# n_episode = 8
-n_episode = 32
-# evaluator_env_num = 4
-evaluator_env_num = 1
+# collector_env_num = 16
+collector_env_num = 8
+# collector_env_num = 4
+n_episode = 8
+# n_episode = 16
+# n_episode = 64
+# n_episode = 128
+evaluator_env_num = 5
+# evaluator_env_num = 1
 # num_simulations = 50
-num_simulations = 200
+# num_simulations = 200
+num_simulations = 400
 # num_simulations = 100
 # update_per_collect = 50
-update_per_collect = 10
-batch_size = 256
+# update_per_collect = 30
+# update_per_collect = 10
+update_per_collect = 200
+# update_per_collect = None
+# replay_ratio = 0.25
+# batch_size = 256
+batch_size = 512
+entropy_weight = 0.01
 max_env_step = int(3e5)
 mcts_ctree = True
 
@@ -24,20 +35,45 @@ grid_size = 20
 max_pushes = 3
 coverage_threshold = 0.95
 push_width = 0.25
+stochasticity = False
+# stochasticity = True
+binary_grid = not stochasticity
+multi_initial_grids = True
 
 # Optional inputs for initialization:
 # - top_view_image_path: path to .npy (H,W,3)/(H,W) or image file used to build occupancy via PreprocessEnvironment.
 # - initial_grid_path: path to a precomputed grid .npy of shape (grid_size, grid_size).
 # If both are None, the env generates a random initial occupancy grid each episode.
 top_view_image_path = None
+initial_grid_path = None
+multi_initial_grids_path = None
+# multi_initial_grids_path = True
 # Relative to the LightZero root (where you run the training script).
-initial_grid_path = "clutter/alphazero/data/simple_1_rect.npy"
+script_dir = os.path.dirname(os.path.abspath(__file__))
+
+root_dir = script_dir
+for _ in range(6):
+    root_dir = os.path.dirname(root_dir)
+
+if stochasticity:
+    stoch_grids_dir = os.path.join(root_dir, "clutter", "alphazero", "data", "stochastic")
+    if multi_initial_grids:
+        multi_initial_grids_path = stoch_grids_dir
+    else:
+        initial_grid_path = os.path.join(stoch_grids_dir, "simple_1_rect.npy")
+else:
+    det_grids_dir = os.path.join(root_dir, "clutter", "alphazero", "data", "deterministic", "1_rect_occupancy_grids")
+    if multi_initial_grids:
+        multi_initial_grids_path = det_grids_dir
+    else:
+        # initial_grid_path = os.path.join(det_grids_dir, "simple_1_rect.npy")
+        initial_grid_path = os.path.join(det_grids_dir, "simple_1_rect_45.npy")
 
 # ==============================================================
 # Main config
 # ==============================================================
 push_planning_alphazero_config = dict(
-    exp_name=f'data_az/push_planning_v1_alphazero_ns{num_simulations}_upc{update_per_collect}_seed0',
+    exp_name=f'data_az/push_planning_v1_alphazero_s{stochasticity}_ns{num_simulations}_upc{update_per_collect}_ew{entropy_weight}_seed0',
     env=dict(
         battle_mode='single_player_mode',
         bot_action_type='none',
@@ -52,11 +88,12 @@ push_planning_alphazero_config = dict(
         initial_pos=0,
         max_pushes=max_pushes,
         coverage_thresh=coverage_threshold,
-        stochasticity=True,
-        binary_grid=False,
+        stochasticity=stochasticity,
+        binary_grid=binary_grid,
         random_fill_ratio=0.5,
         top_view_image_path=top_view_image_path,
         initial_grid_path=initial_grid_path,
+        multi_initial_grids_path=multi_initial_grids_path,
         square_size=500,
         # LightZero conventions
         agent_vs_human=False,
@@ -73,11 +110,15 @@ push_planning_alphazero_config = dict(
         simulation_env_config_type='single_player_mode',
         model=dict(
             observation_shape=(3, grid_size, grid_size),
-            action_space_size=int((2 * grid_size) * 9),
-            num_res_blocks=2,
-            num_channels=32,
-            value_head_hidden_channels=[32],
-            policy_head_hidden_channels=[32],
+            action_space_size=int((4 * grid_size) * 9),
+            # num_res_blocks=2,
+            # num_channels=32,
+            # value_head_hidden_channels=[32],
+            # policy_head_hidden_channels=[32],
+            num_res_blocks=8,
+            num_channels=256,
+            value_head_hidden_channels=[256, 256],
+            policy_head_hidden_channels=[256, 256],
         ),
         cuda=True,
         update_per_collect=update_per_collect,
@@ -87,10 +128,13 @@ push_planning_alphazero_config = dict(
         learning_rate=0.001,
         grad_clip_value=1.0,
         value_weight=1.0,
-        entropy_weight=0.0,
+        entropy_weight=entropy_weight,
+        # entropy_weight=0.05,
         n_episode=n_episode,
-        eval_freq=int(5e3),
+        # eval_freq=int(5e3),
+        eval_freq=500,
         mcts=dict(num_simulations=num_simulations),
+        other=dict(replay_buffer=dict(replay_buffer_size=int(1e5))),
         collector_env_num=collector_env_num,
         evaluator_env_num=evaluator_env_num,
     ),
@@ -124,4 +168,6 @@ create_config = push_planning_alphazero_create_config
 if __name__ == '__main__':
     from lzero.entry import train_alphazero
 
+    # train_alphazero([main_config, create_config], seed=0, max_env_step=max_env_step,
+    #                 model_path='./data_az/push_planning_v1_alphazero_ns200_upc3_seed0/ckpt/ckpt_best.pth.tar')
     train_alphazero([main_config, create_config], seed=0, max_env_step=max_env_step)

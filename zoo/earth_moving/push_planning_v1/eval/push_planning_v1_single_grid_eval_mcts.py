@@ -9,7 +9,7 @@ from ding.policy import create_policy
 from lzero.model.alphazero_model import AlphaZeroModel
 
 # Your custom environment and configuration
-from earth_moving.earth_moving.algorithms.LightZero.zoo.earth_moving.push_planning_v1.config.push_planning_v1_alphazero_config import main_config, create_config
+from zoo.earth_moving.push_planning_v1.config.push_planning_v1_alphazero_config import main_config, create_config
 # from envs.push_lightzero_env import PushLightZeroEnv
 from ding.utils import ENV_REGISTRY
 
@@ -52,12 +52,12 @@ def run_evaluation(grid_path, checkpoint_path=None):
     main_config.env.top_view_image_path = None # Force it to use the grid
 
     # Override simulations just for this inference run
-    main_config.policy.mcts.num_simulations = 20000
+    # main_config.policy.mcts.num_simulations = 20000
 
     # Crank up the exploration constant (Default is 1.25)
     # Setting this to 5.0 or 10.0 forces the MCTS to heavily prioritize unvisited nodes
     # main_config.policy.mcts.pb_c_init = 10.0
-    main_config.policy.mcts.pb_c_init = 0.05
+    # main_config.policy.mcts.pb_c_init = 0.05
     
     # 2. Plot the grid
     plot_initial_grid(grid_path)
@@ -162,10 +162,12 @@ def run_evaluation(grid_path, checkpoint_path=None):
         total_reward += reward
         step += 1
         
-        print(f"\nStep {step} Executed: Action={action}, Reward={reward:.4f}")
+        delta_s, theta = env.push_env.action_space[action]
+        print(f"\nStep {step} Executed: Action={action}, Delta_s={delta_s:.4f}, Theta={theta:.4f}, Reward={reward:.4f}")
         
         # Render the state and the physical drawing
         env.render(mode='state_realtime_mode')
+        env.render(mode='image_savefile_mode')
         # env.render(mode='image_realtime_mode')
 
     print("\n--- Episode Finished ---")
@@ -176,7 +178,23 @@ def run_evaluation(grid_path, checkpoint_path=None):
 
 if __name__ == "__main__":
     # Pointing to the file you successfully loaded in your error log
-    dummy_grid_path = "clutter/alphazero/data/simple_1_rect.npy"
-    trained_checkpoint = None 
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+
+    root_dir = script_dir
+    for _ in range(6):
+        root_dir = os.path.dirname(root_dir)
+
+    # dummy_grid_path = os.path.join(root_dir, "clutter", "alphazero", "data", "simple_1_rect.npy")
+    dummy_grid_path = os.path.join(root_dir, "clutter", "alphazero", "data", "deterministic", "simple_1_rect.npy")
+    # dummy_grid_path = os.path.join(root_dir, "clutter", "alphazero", "data", "deterministic", "simple_1_rect_45.npy")
+
+    print(f"Checking for file at: {dummy_grid_path}")
+    # trained_checkpoint = None 
+    trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns200_upcNone_ew0.01_seed0_260601_013343/ckpt/ckpt_best.pth.tar'
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns200_upc10_ew0.0_seed0_260519_123852/ckpt/ckpt_best.pth.tar'
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_ns200_upc3_seed0_260513_204909/ckpt/iteration_0.pth.tar'
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_ns200_upc3_seed0_260513_222633/ckpt/ckpt_best.pth.tar'
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_ns200_upc3_seed0/ckpt/ckpt_best.pth.tar'
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_ns200_upc10_seed0_260511_234058/ckpt/ckpt_best.pth.tar'
     
     run_evaluation(grid_path=dummy_grid_path, checkpoint_path=trained_checkpoint)

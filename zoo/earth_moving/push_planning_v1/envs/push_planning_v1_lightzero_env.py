@@ -1,6 +1,8 @@
 import copy
 import sys
 from pathlib import Path
+from time import time
+import os
 from typing import Optional, Tuple
 
 import gymnasium as gym
@@ -71,18 +73,18 @@ class PushLightZeroEnv(BaseEnv):
         replay_path=None,
         channel_last=False,
         scale=True,
-        stop_value=1.0,
         alphazero_mcts_ctree=False,
         grid_size=20,
         push_width=0.25,
         initial_pos=0,
         max_pushes=3,
         coverage_thresh=0.95,
-        stochasticity=True,
-        binary_grid=False,
+        # stochasticity=True,
+        # binary_grid=False,
         random_fill_ratio=0.5,
         # Optional static inputs. If both are None, a random grid is generated.
         initial_grid_path=None,
+        multi_initial_grids_path=None,
         initial_grid=None,
         total_occupied=None,
         total_pixels_in_cell=0.0,
@@ -113,9 +115,8 @@ class PushLightZeroEnv(BaseEnv):
 
         self.grid_size = int(self._cfg.grid_size)
         self.boundary_points = _default_boundary_points(self.grid_size)
-        self.delta_s_options = list(
-            np.arange(-int(len(self.boundary_points) / 2), int(len(self.boundary_points) / 2), 2)
-        )
+        self._bp_array = np.array(self.boundary_points, dtype=np.float32)
+        self.delta_s_options = list(np.arange(-int(len(self.boundary_points) / 2), int(len(self.boundary_points) / 2)))
         self.theta_options = np.linspace(0, np.pi, 9)
 
         occupancy_grid, total_occupied, total_pixels_in_cell = self._build_initial_grid()
@@ -181,6 +182,20 @@ class PushLightZeroEnv(BaseEnv):
             )
             total_pixels_in_cell = preprocess.total_pixels_in_cell
             return grid, float(total_occupied), float(total_pixels_in_cell)
+        elif self._cfg.multi_initial_grids_path:
+            grids_path = Path(self._cfg.multi_initial_grids_path)
+            if not grids_path.is_absolute():
+                grids_path = _find_repo_root() / grids_path
+            if grids_path.is_dir():
+                grid_files = sorted(grids_path.glob('*.npy'))
+                if not grid_files:
+                    raise ValueError(f'No .npy files found in directory: {grids_path}')
+                rng = np.random.default_rng()
+                grids_path = grid_files[int(rng.integers(len(grid_files)))]
+                grid = np.load(str(grids_path))
+            else:
+                raise ValueError(f'multi_initial_grids_path must be a directory, got: {grids_path}')
+
         else:
             rng = np.random.default_rng()
             if bool(self._cfg.stochasticity) and not bool(self._cfg.binary_grid):
@@ -239,7 +254,7 @@ class PushLightZeroEnv(BaseEnv):
         grid = state['grid_mask'].astype(np.float32)
 
         s_idx = int(state['s_idx'])
-        boundary_point = np.array(self.boundary_points[s_idx], dtype=np.float32)
+        boundary_point = self._bp_array[s_idx]
         i = min(max(int(boundary_point[0] * self.grid_size), 0), self.grid_size - 1)
         j = min(max(int(boundary_point[1] * self.grid_size), 0), self.grid_size - 1)
 
@@ -312,6 +327,12 @@ class PushLightZeroEnv(BaseEnv):
         self._last_step_reward = 0.0
 
         if init_state is None:
+            if self._cfg.get('multi_initial_grids_path') and not self._cfg.get('initial_grid_path'):
+                # Re-pick a random grid each episode
+                occupancy_grid, total_occupied, total_pixels_in_cell = self._build_initial_grid()
+                self.push_env.initial_state['grid_mask'] = occupancy_grid.copy()
+                self.push_env.total_occupied = float(total_occupied)
+                self.push_env.total_pixels_in_cell = float(total_pixels_in_cell)
             self.push_env.reset()
         else:
             self.push_env.current_state = self._decode_board_state(init_state)
@@ -356,18 +377,29 @@ class PushLightZeroEnv(BaseEnv):
     def seed(self, seed: int, dynamic_seed: bool = True):
         np.random.seed(seed)
 
-    def render(self, mode: str = 'state_realtime_mode'):
+    def render(self, mode: str = 'state_realtime_mode', save_path: Optional[str] = None):
         state = self.push_env.current_state
         coverage = self.push_env.compute_coverage(state['grid_mask'])
         if mode == 'state_realtime_mode':
+            normed_point = self.push_env.transform_s_to_normed_world(state['s_idx'])
             print(
-                f's_idx={state["s_idx"]}, pushes={state["num_pushes"]}/{self.push_env.max_pushes}, '
-                f'coverage={coverage:.4f}, return={self._eval_episode_return:.4f}'
+                f's_idx={state["s_idx"]}, normed_point={normed_point}, total_length={state["length"]:.4f}, '
+                f'pushes={state["num_pushes"]}/{self.push_env.max_pushes}, coverage={coverage:.4f}, return={self._eval_episode_return:.4f}'
             )
         elif mode in ['image_realtime_mode', 'image_debug_mode']:
             self.push_env.draw_grid_environment(state['grid_mask'])
-        # elif mode == 'image_debug_mode':
-        #     self.push_env.draw_grid_environment(state['grid_mask'])
+        elif mode == 'image_savefile_mode':
+            # Create a default output directory if one isn't provided
+            if save_path is None:
+                os.makedirs('render_output', exist_ok=True)
+                # Create a unique filename using pushes and a timestamp
+                timestamp = int(time() * 100)
+                save_path = f"render_output/step_{state['num_pushes']}_{timestamp}.png"
+                
+            # Pass the save path down to the updated plotting function
+            self.push_env.draw_grid_environment(state['grid_mask'], save_path=save_path)
+            # Optional: Print where it was saved for easy tracking
+            # print(f"Saved render to: {save_path}")
 
     def close(self):
         pass
