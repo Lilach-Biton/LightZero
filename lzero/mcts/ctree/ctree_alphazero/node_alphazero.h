@@ -10,7 +10,8 @@
 class Node : public std::enable_shared_from_this<Node> {
 public:
     // Parent and child nodes are managed using shared_ptr
-    std::shared_ptr<Node> parent;
+    // std::shared_ptr<Node> parent;
+    std::weak_ptr<Node> parent;
     std::map<int, std::shared_ptr<Node>> children;
 
     // Constructor
@@ -40,7 +41,10 @@ public:
             // (pass the negative leaf_value).
             update(leaf_value);
             if (!is_root()) {
-                parent->update_recursive(-leaf_value, battle_mode_in_simulation_env);
+                // parent->update_recursive(-leaf_value, battle_mode_in_simulation_env);
+                if (auto p = parent.lock()) {
+                    p->update_recursive(-leaf_value, battle_mode_in_simulation_env);
+                }
             }
         }
         else if (battle_mode_in_simulation_env == "play_with_bot_mode") {
@@ -48,8 +52,11 @@ public:
             // (pass the same leaf_value).
             update(leaf_value);
             if (!is_root()) {
-                parent->update_recursive(leaf_value, battle_mode_in_simulation_env);
-            }
+            //    parent->update_recursive(leaf_value, battle_mode_in_simulation_env);
+                if (auto p = parent.lock()) {
+                    p->update_recursive(leaf_value, battle_mode_in_simulation_env);
+                }
+            } 
         }
         else {
             // Error handling: an invalid battle_mode_in_simulation_env was provided.
@@ -66,7 +73,8 @@ public:
 
     // Check if the node is the root node
     bool is_root() const {
-        return parent == nullptr;
+        // return parent == nullptr;
+        return parent.expired();
     }
 
     // Add a child node
@@ -79,7 +87,8 @@ public:
 
     // Get the parent node
     std::shared_ptr<Node> get_parent() const {
-        return parent;
+        // return parent;
+        return parent.lock();
     }
 
     // Get the child nodes
