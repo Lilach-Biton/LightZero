@@ -1,7 +1,10 @@
+import copy
 import os
 from functools import partial
+from pathlib import Path
 from typing import Optional, Tuple
 
+import numpy as np
 import torch
 from ding.config import compile_config
 from ding.envs import create_env_manager, get_vec_env_setting
@@ -9,6 +12,7 @@ from ding.policy import create_policy
 from ding.utils import set_pkg_seed
 from ding.worker import BaseLearner, create_buffer
 from ditk import logging
+from easydict import EasyDict
 from lzero.policy import visit_count_temperature
 from lzero.worker import AlphaZeroCollector, AlphaZeroEvaluator
 from tensorboardX import SummaryWriter
@@ -42,6 +46,30 @@ def train_alphazero(
     """
     cfg, create_cfg = input_cfg
     create_cfg.policy.type = create_cfg.policy.type
+
+    def _load_fixed_eval_grids(env_cfg_base):
+        """Load held-out grids from cfg.env.fixed_eval_grids_path and build per-grid env cfgs."""
+        grids_path = Path(env_cfg_base.fixed_eval_grids_path)
+        grid_files = sorted(grids_path.glob('*.npy'))
+        if not grid_files:
+            logging.warning(f'[train_alphazero] fixed_eval_grids_path has no .npy files: {grids_path}')
+            return [], []
+
+        raw_optimal = getattr(env_cfg_base, 'fixed_grid_optimal_returns', None) or {}
+        grid_cfgs, optimal_returns = [], []
+        for gf in grid_files:
+            grid = np.load(str(gf))
+            total_occ = float(np.count_nonzero(grid) if grid.dtype == np.bool_ else np.sum(grid))
+            gcfg = EasyDict(copy.deepcopy(dict(env_cfg_base)))
+            gcfg.initial_grid = grid
+            gcfg.total_occupied = total_occ
+            gcfg.multi_initial_grids_path = None
+            gcfg.initial_grid_path = None
+            gcfg.grid_id = gf.stem
+            grid_cfgs.append(gcfg)
+            optimal_returns.append(raw_optimal.get(gf.stem))
+        logging.info(f'[train_alphazero] loaded {len(grid_cfgs)} fixed eval grids from {grids_path}')
+        return grid_cfgs, optimal_returns
 
     if cfg.policy.cuda and torch.cuda.is_available():
         cfg.policy.device = 'cuda'
@@ -80,6 +108,11 @@ def train_alphazero(
         tb_logger=tb_logger,
         exp_name=cfg.exp_name,
     )
+    # Load fixed held-out grids if configured
+    fixed_eval_grid_cfgs, fixed_grid_optimal_returns = [], []
+    if getattr(cfg.env, 'fixed_eval_grids_path', None):
+        fixed_eval_grid_cfgs, fixed_grid_optimal_returns = _load_fixed_eval_grids(evaluator_env_cfg[0])
+
     evaluator = AlphaZeroEvaluator(
         eval_freq=cfg.policy.eval_freq,
         n_evaluator_episode=cfg.env.n_evaluator_episode,
@@ -88,6 +121,10 @@ def train_alphazero(
         policy=policy.eval_mode,
         tb_logger=tb_logger,
         exp_name=cfg.exp_name,
+        env_config=cfg.env,
+        fixed_eval_grid_cfgs=fixed_eval_grid_cfgs,
+        fixed_grid_optimal_returns=fixed_grid_optimal_returns,
+        fixed_grid_env_fn=env_fn if fixed_eval_grid_cfgs else None,
     )
 
     # ==============================================================

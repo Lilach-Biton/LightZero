@@ -408,13 +408,17 @@ class AlphaZeroPolicy(Policy):
             if len(result) == 3:
                 # ctree implementation returns: action, mcts_probs, root
                 action, mcts_probs, root = result
+                # root.value is the MCTS mean Q-value at the root node (float property)
+                predicted_value = float(root.value)
             else:
                 # ptree implementation returns: action, mcts_probs
                 action, mcts_probs = result
+                predicted_value = None
 
             output[env_id] = {
                 'action': action,
                 'probs': mcts_probs,
+                'predicted_value': predicted_value,
             }
 
         return output

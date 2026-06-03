@@ -7,11 +7,11 @@ import os
 # collector_env_num = 16
 collector_env_num = 8
 # collector_env_num = 4
-n_episode = 8
+# n_episode = 8
 # n_episode = 16
-# n_episode = 64
+n_episode = 64
 # n_episode = 128
-evaluator_env_num = 5
+evaluator_env_num = 10
 # evaluator_env_num = 1
 # num_simulations = 50
 # num_simulations = 200
@@ -20,11 +20,11 @@ num_simulations = 400
 # update_per_collect = 50
 # update_per_collect = 30
 # update_per_collect = 10
-update_per_collect = 200
-# update_per_collect = None
-# replay_ratio = 0.25
-# batch_size = 256
-batch_size = 512
+# update_per_collect = 200
+update_per_collect = None
+replay_ratio = 0.25
+batch_size = 256
+# batch_size = 512
 entropy_weight = 0.01
 max_env_step = int(3e5)
 mcts_ctree = True
@@ -47,13 +47,14 @@ multi_initial_grids = True
 top_view_image_path = None
 initial_grid_path = None
 multi_initial_grids_path = None
-# multi_initial_grids_path = True
+
 # Relative to the LightZero root (where you run the training script).
 script_dir = os.path.dirname(os.path.abspath(__file__))
 
 root_dir = script_dir
 for _ in range(6):
     root_dir = os.path.dirname(root_dir)
+
 
 if stochasticity:
     stoch_grids_dir = os.path.join(root_dir, "clutter", "alphazero", "data", "stochastic")
@@ -62,12 +63,18 @@ if stochasticity:
     else:
         initial_grid_path = os.path.join(stoch_grids_dir, "simple_1_rect.npy")
 else:
-    det_grids_dir = os.path.join(root_dir, "clutter", "alphazero", "data", "deterministic", "1_rect_occupancy_grids")
+    det_grids_dir = os.path.join(root_dir, "clutter", "alphazero", "data", "deterministic")
+    # Fixed held-out grids for deterministic evaluation diagnostics.
+    # Set fixed_eval_grids_path to a directory of .npy grid files to enable per-grid tracking.
+    # fixed_grid_optimal_returns maps grid filename stems to their known optimal episode return;
+    # leave as None for grids whose optimal is unknown (regret won't be computed for those).
+    fixed_eval_grids_path = os.path.join(det_grids_dir, "eval_grids")
+    fixed_grid_optimal_returns = {'simple_1_rect': 4.05, 'simple_1_rect_45': 4.15}
     if multi_initial_grids:
-        multi_initial_grids_path = det_grids_dir
+        multi_initial_grids_path = os.path.join(det_grids_dir, "1_rect_occupancy_grids")
     else:
-        # initial_grid_path = os.path.join(det_grids_dir, "simple_1_rect.npy")
-        initial_grid_path = os.path.join(det_grids_dir, "simple_1_rect_45.npy")
+        # initial_grid_path = os.path.join(det_grids_dir, "eval_grids", "simple_1_rect.npy")
+        initial_grid_path = os.path.join(det_grids_dir, "eval_grids", "simple_1_rect_45.npy")
 
 # ==============================================================
 # Main config
@@ -95,6 +102,8 @@ push_planning_alphazero_config = dict(
         initial_grid_path=initial_grid_path,
         multi_initial_grids_path=multi_initial_grids_path,
         square_size=500,
+        fixed_eval_grids_path=fixed_eval_grids_path,
+        fixed_grid_optimal_returns=fixed_grid_optimal_returns,
         # LightZero conventions
         agent_vs_human=False,
         prob_random_agent=0,
@@ -109,7 +118,7 @@ push_planning_alphazero_config = dict(
         simulation_env_id='push_lightzero',
         simulation_env_config_type='single_player_mode',
         model=dict(
-            observation_shape=(3, grid_size, grid_size),
+            observation_shape=(5, grid_size, grid_size),
             action_space_size=int((4 * grid_size) * 9),
             # num_res_blocks=2,
             # num_channels=32,
@@ -122,11 +131,12 @@ push_planning_alphazero_config = dict(
         ),
         cuda=True,
         update_per_collect=update_per_collect,
+        replay_ratio=replay_ratio,
         batch_size=batch_size,
         optim_type='Adam',
-        piecewise_decay_lr_scheduler=False,
-        learning_rate=0.001,
-        grad_clip_value=1.0,
+        # piecewise_decay_lr_scheduler=False,
+        learning_rate=0.0001,
+        # grad_clip_value=1.0,
         value_weight=1.0,
         entropy_weight=entropy_weight,
         # entropy_weight=0.05,
