@@ -264,7 +264,25 @@ class PushLightZeroEnv(BaseEnv):
         remaining = 1.0 - (float(state['num_pushes']) / float(self.push_env.max_pushes))
         remaining_plane = np.full_like(grid, np.clip(remaining, 0.0, 1.0), dtype=np.float32)
 
-        raw_obs = np.stack([grid, position_plane, remaining_plane], axis=0).astype(np.float32)
+        # accumulated length, normalized the same way the reward normalizes it
+        #TODO check for self.push_env.max_pushes instead (also in push_environment_v1_upd.py)
+        if state['num_pushes']:
+            max_length_tot = (np.sqrt(2) * self.grid_size + max(self.delta_s_options)) * state['num_pushes']
+            length_norm = np.clip(state['length'] / max_length_tot, 0.0, 1.0)
+        else:
+            length_norm = 0.0
+        length_plane = np.full_like(grid, length_norm, dtype=np.float32)
+
+        # coverage so far (uses the total_occupied you're now serializing correctly)
+        coverage = self.push_env.compute_coverage(grid)
+        coverage_plane = np.full_like(grid, np.clip(coverage, 0.0, 1.0), dtype=np.float32)
+
+        raw_obs = np.stack([grid, position_plane, remaining_plane, length_plane, coverage_plane], axis=0).astype(np.float32)
+
+        # raw_obs = np.stack([grid, position_plane, remaining_plane], axis=0).astype(np.float32)
+
+        assert np.isfinite(raw_obs).all(), f"CRITICAL: Invalid value (NaN/Inf) detected in observation!\nObs: {raw_obs}"
+
         scale_obs = np.clip(raw_obs, 0.0, 1.0) if self.scale else raw_obs
 
         if self.channel_last:
@@ -292,6 +310,7 @@ class PushLightZeroEnv(BaseEnv):
                 float(state['length']),
                 float(state['len_pushes']),
                 float(state['len_path']),
+                float(self.push_env.total_occupied),
             ],
             dtype=np.float32,
         )
@@ -303,16 +322,16 @@ class PushLightZeroEnv(BaseEnv):
         else:
             flat = np.asarray(init_state, dtype=np.float32).reshape(-1)
 
-        expected_size = 5 + self.grid_size * self.grid_size
+        expected_size = 6 + self.grid_size * self.grid_size
         if flat.size != expected_size:
             raise ValueError(
                 f'Invalid init_state size {flat.size}; expected {expected_size} '
-                f'(5 scalar state values + {self.grid_size * self.grid_size} grid cells).'
+                f'(6 scalar state values + {self.grid_size * self.grid_size} grid cells).'
             )
 
-        header = flat[:5]
-        grid = flat[5:].reshape(self.grid_size, self.grid_size)
-        return {
+        header = flat[:6]
+        grid = flat[6:].reshape(self.grid_size, self.grid_size)
+        state = {
             's_idx': int(header[0]),
             'num_pushes': int(header[1]),
             'length': float(header[2]),
@@ -320,6 +339,7 @@ class PushLightZeroEnv(BaseEnv):
             'len_path': float(header[4]),
             'grid_mask': grid.copy(),
         }
+        return state, float(header[5])
 
     def reset(self, start_player_index: int = 0, init_state=None, katago_policy_init=False, katago_game_state=None):
         self._current_player = self.players[0]
@@ -335,12 +355,7 @@ class PushLightZeroEnv(BaseEnv):
                 self.push_env.total_pixels_in_cell = float(total_pixels_in_cell)
             self.push_env.reset()
         else:
-            self.push_env.current_state = self._decode_board_state(init_state)
-            grid_mask = self.push_env.current_state['grid_mask']
-            if self.push_env.stochastic_push:
-                total_occupied = float(np.sum(grid_mask))
-            else:
-                total_occupied = float(np.count_nonzero(grid_mask))
+            self.push_env.current_state, total_occupied = self._decode_board_state(init_state)
             self.push_env.total_occupied = max(total_occupied, 1e-6)
 
         return self._build_obs()
@@ -351,6 +366,7 @@ class PushLightZeroEnv(BaseEnv):
         else:
             action = int(action)
         _, reward, done, info = self.push_env.step(action)
+        assert np.isfinite(reward), f"CRITICAL: Invalid value (NaN/Inf) detected in reward!\nReward: {reward}"
         reward = float(reward)
         self._last_step_reward = reward
         self._eval_episode_return += reward
@@ -359,7 +375,11 @@ class PushLightZeroEnv(BaseEnv):
         info = dict(info)
         if done:
             info['eval_episode_return'] = float(self._eval_episode_return)
-
+            state = self.push_env.current_state
+            info['final_coverage'] = float(info.get('coverage', self.push_env.compute_coverage(state['grid_mask'])))
+            info['total_path_length'] = float(state['length'])
+            info['num_pushes_used'] = int(state['num_pushes'])
+            info['success'] = float(info['final_coverage'] >= self.push_env.coverage_thresh)
         return BaseEnvTimestep(obs, np.array(reward, dtype=np.float32), done, info)
 
     def get_done_winner(self):
@@ -375,7 +395,9 @@ class PushLightZeroEnv(BaseEnv):
         return copy.deepcopy(self)
 
     def seed(self, seed: int, dynamic_seed: bool = True):
-        np.random.seed(seed)
+        self._seed = seed
+        self._dynamic_seed = dynamic_seed
+        np.random.seed(self._seed)
 
     def render(self, mode: str = 'state_realtime_mode', save_path: Optional[str] = None):
         state = self.push_env.current_state

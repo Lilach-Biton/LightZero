@@ -13,20 +13,6 @@ from zoo.earth_moving.push_planning_v1.config.push_planning_v1_alphazero_config 
 # from envs.push_lightzero_env import PushLightZeroEnv
 from ding.utils import ENV_REGISTRY
 
-# def plot_initial_grid(grid_path):
-#     """Loads and plots the initial grid numpy array."""
-#     print(f"Loading initial grid from: {grid_path}")
-#     grid = np.load(grid_path)
-    
-#     plt.figure(figsize=(6, 6))
-#     plt.title("Initial Occupancy Grid")
-#     plt.imshow(grid, cmap='viridis', interpolation='nearest')
-#     plt.colorbar(label='Occupancy')
-#     plt.show(block=False)
-#     plt.pause(2) # Pause briefly so you can see it before the episode starts
-#     plt.close()
-    
-#     return grid
 
 def plot_initial_grid(grid_path):
     """Loads and plots the initial grid numpy array."""
@@ -60,7 +46,7 @@ def run_evaluation(grid_path, checkpoint_path=None):
     # main_config.policy.mcts.pb_c_init = 0.05
     
     # 2. Plot the grid
-    plot_initial_grid(grid_path)
+    # plot_initial_grid(grid_path)
 
     # 3. Compile the config to inject all missing DI-engine defaults
     # This automatically adds missing flags like 'on_policy' to prevent errors!
@@ -112,7 +98,7 @@ def run_evaluation(grid_path, checkpoint_path=None):
     pprint.pprint(cfg)
     # ----------------------------------
     print("\n--- Starting Episode ---")
-    env.render(mode='state_realtime_mode') 
+    # env.render(mode='state_realtime_mode') 
     # env.render(mode='image_realtime_mode') 
 
     while not done:
@@ -166,8 +152,8 @@ def run_evaluation(grid_path, checkpoint_path=None):
         print(f"\nStep {step} Executed: Action={action}, Delta_s={delta_s:.4f}, Theta={theta:.4f}, Reward={reward:.4f}")
         
         # Render the state and the physical drawing
-        env.render(mode='state_realtime_mode')
-        env.render(mode='image_savefile_mode')
+        # env.render(mode='state_realtime_mode')
+        # env.render(mode='image_savefile_mode')
         # env.render(mode='image_realtime_mode')
 
     print("\n--- Episode Finished ---")
@@ -185,12 +171,18 @@ if __name__ == "__main__":
         root_dir = os.path.dirname(root_dir)
 
     # dummy_grid_path = os.path.join(root_dir, "clutter", "alphazero", "data", "simple_1_rect.npy")
-    dummy_grid_path = os.path.join(root_dir, "clutter", "alphazero", "data", "deterministic", "simple_1_rect.npy")
+    # dummy_grid_path = os.path.join(root_dir, "clutter", "alphazero", "data", "deterministic", "simple_1_rect.npy")
     # dummy_grid_path = os.path.join(root_dir, "clutter", "alphazero", "data", "deterministic", "simple_1_rect_45.npy")
+    dummy_grid_path = os.path.join(root_dir, "clutter", "alphazero", "data", "deterministic", "1_rect_occupancy_grids", "occ_0000.npy")
 
     print(f"Checking for file at: {dummy_grid_path}")
     # trained_checkpoint = None 
-    trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns200_upcNone_ew0.01_seed0_260601_013343/ckpt/ckpt_best.pth.tar'
+    trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns400_upcNone_ew0.01_seed0_260603_062855/ckpt/ckpt_best.pth.tar'
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns1000_upcNone_ew0.01_seed0/ckpt/ckpt_best.pth.tar'
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns400_upc200_ew0.01_seed0_260602_115917/ckpt/ckpt_best.pth.tar'
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns400_upc200_ew0.01_seed0_260602_135522/ckpt/ckpt_best.pth.tar'
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns400_upc200_ew0.01_seed0_260601_192052/ckpt/ckpt_best.pth.tar'
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns200_upcNone_ew0.01_seed0_260601_013343/ckpt/ckpt_best.pth.tar'
     # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns200_upc10_ew0.0_seed0_260519_123852/ckpt/ckpt_best.pth.tar'
     # trained_checkpoint = './data_az/push_planning_v1_alphazero_ns200_upc3_seed0_260513_204909/ckpt/iteration_0.pth.tar'
     # trained_checkpoint = './data_az/push_planning_v1_alphazero_ns200_upc3_seed0_260513_222633/ckpt/ckpt_best.pth.tar'
