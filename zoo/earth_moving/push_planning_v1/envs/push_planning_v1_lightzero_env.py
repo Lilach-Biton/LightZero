@@ -135,10 +135,11 @@ class PushLightZeroEnv(BaseEnv):
             stochasticity=bool(self._cfg.stochasticity),
             grid_size=self.grid_size,
             action_prune=False,  # Set to True to enable dynamic action pruning
+            k=float(self._cfg.get('reward_k', 1.0)),
         )
 
         self.total_num_actions = len(self.push_env.action_space)
-        obs_shape = (3, self.grid_size, self.grid_size)
+        obs_shape = (5, self.grid_size, self.grid_size)
         self._observation_space = gym.spaces.Box(low=0.0, high=1.0, shape=obs_shape, dtype=np.float32)
         self._action_space = gym.spaces.Discrete(self.total_num_actions)
         self._reward_space = gym.spaces.Box(low=-np.inf, high=np.inf, shape=(1,), dtype=np.float32)
