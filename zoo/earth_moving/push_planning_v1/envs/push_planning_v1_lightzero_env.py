@@ -64,11 +64,18 @@ class PushLightZeroEnv(BaseEnv):
     AlphaZero's single-player workflow in LightZero.
     """
 
+    # Push-environment class to instantiate. Subclasses (e.g. the MuZero env)
+    # override this to swap in a different reward; AlphaZero keeps the default
+    # terminal-only-reward PushEnvironment.
+    push_env_cls = PushEnvironment
+
     config = dict(
         env_id='PushLightZero',
         non_zero_sum=True,
         battle_mode='single_player_mode',
-        battle_mode_in_simulation_env='self_play_mode',
+        # 'single_player_mode' routes the ptree AZ MCTS to the monotone (negate=False) backup;
+        # 'self_play_mode' would sign-alternate values per tree level (two-player minimax).
+        battle_mode_in_simulation_env='single_player_mode',
         bot_action_type='none',
         replay_path=None,
         channel_last=False,
@@ -82,6 +89,17 @@ class PushLightZeroEnv(BaseEnv):
         # stochasticity=True,
         # binary_grid=False,
         random_fill_ratio=0.5,
+        # Restrict legal actions to pushes that hit particles (shrinks the 720-action space).
+        action_prune=False,
+        # delta_s = absolute boundary index of the push start instead of an offset from the
+        # current position (MuZero geometric-action mode; needs PushEnvironmentMuzero).
+        absolute_actions=False,
+        # Per-action angled shovel: action_space entries become 3-tuples (delta_s, theta, shovel)
+        # instead of 2-tuples, growing the space x7 (flat + right/left x {22.5,45,67.5}deg).
+        # STOCHASTIC-ONLY — the env self-gates (enable_angled_shovel and stochastic_push), so a
+        # deterministic config leaves it a no-op. When True, bump action_space_size in the model
+        # cfg to match (int((4*grid_size)*9*7)); total_num_actions auto-scales from the env.
+        enable_angled_shovel=False,
         # Optional static inputs. If both are None, a random grid is generated.
         initial_grid_path=None,
         multi_initial_grids_path=None,
@@ -91,7 +109,20 @@ class PushLightZeroEnv(BaseEnv):
         # Optional image preprocessing path.
         top_view_image_path=None,
         square_size=500,
+        # Stochastic MuZero Option B (use_ture_chance_label_in_chance_encoder=True): include the
+        # env's true chance label in every obs dict as obs['chance']. The label is read from
+        # ``push_env.chance_label`` (an int in [0, chance_space_size)), which the push environment
+        # must set each step to the discretized id of the stochastic outcome that just occurred
+        # (and reset to 0 on episode reset). Off by default: the 'learned' chance mode (Option A)
+        # and all non-stochastic algorithms don't want the extra key.
+        emit_chance_label=False,
     )
+
+    def _extra_push_env_kwargs(self) -> dict:
+        """Extra kwargs forwarded to ``push_env_cls``. The base (AlphaZero) env adds
+        none, unless absolute_actions swapped in PushEnvironmentMuzero (terminal reward);
+        the MuZero subclass overrides this to pass its reward-shaping params."""
+        return getattr(self, '_absact_push_env_kwargs', {})
 
     @classmethod
     def default_config(cls) -> EasyDict:
@@ -109,19 +140,33 @@ class PushLightZeroEnv(BaseEnv):
         self.scale = self._cfg.scale
         self.non_zero_sum = True
         self.battle_mode = 'single_player_mode'
-        self.battle_mode_in_simulation_env = 'self_play_mode'
+        self.battle_mode_in_simulation_env = 'single_player_mode'
         self.players = [1]
         self._current_player = 1
 
         self.grid_size = int(self._cfg.grid_size)
         self.boundary_points = _default_boundary_points(self.grid_size)
         self._bp_array = np.array(self.boundary_points, dtype=np.float32)
-        self.delta_s_options = list(np.arange(-int(len(self.boundary_points) / 2), int(len(self.boundary_points) / 2)))
+        if bool(self._cfg.get('absolute_actions', False)):
+            # delta_s = absolute boundary point index of the push start: action index k always
+            # means the same world push (stationary policy-head semantics; same MDP, bijective
+            # per-state relabeling).
+            self.delta_s_options = list(np.arange(len(self.boundary_points)))
+            if self.push_env_cls is PushEnvironment:
+                # Base PushEnvironment resolves delta_s relative to s_idx; absolute indices need
+                # the Muzero subclass's _resolve_push_start_idx/_boundary_walk_length overrides.
+                # reward_mode='terminal' keeps the exact AlphaZero terminal-only reward, so only
+                # the action labeling (and max_length normalization) changes.
+                from clutter.mcts_vanilla_v1.push_environment_v1_muzero import PushEnvironmentMuzero
+                self.push_env_cls = PushEnvironmentMuzero
+                self._absact_push_env_kwargs = dict(reward_mode='terminal', absolute_actions=True)
+        else:
+            self.delta_s_options = list(np.arange(-int(len(self.boundary_points) / 2), int(len(self.boundary_points) / 2)))
         self.theta_options = np.linspace(0, np.pi, 9)
 
         occupancy_grid, total_occupied, total_pixels_in_cell = self._build_initial_grid()
 
-        self.push_env = PushEnvironment(
+        self.push_env = self.push_env_cls(
             boundary_points=self.boundary_points,
             delta_s_options=self.delta_s_options,
             theta_options=self.theta_options,
@@ -134,8 +179,15 @@ class PushLightZeroEnv(BaseEnv):
             total_pixels_in_cell=float(total_pixels_in_cell),
             stochasticity=bool(self._cfg.stochasticity),
             grid_size=self.grid_size,
-            action_prune=False,  # Set to True to enable dynamic action pruning
+            # Dynamic action pruning: restrict legal actions to pushes that actually hit
+            # particles (drops the ~majority of pushes that miss). Off by default (AlphaZero).
+            action_prune=bool(self._cfg.get('action_prune', False)),
             k=float(self._cfg.get('reward_k', 1.0)),
+            # Per-action angled shovel (stochastic-only; env self-gates against stochastic_push).
+            # Off -> 2-tuple action space unchanged; on -> 3-tuple space (x7), total_num_actions
+            # below auto-scales from len(push_env.action_space).
+            enable_angled_shovel=bool(self._cfg.get('enable_angled_shovel', False)),
+            **self._extra_push_env_kwargs(),
         )
 
         self.total_num_actions = len(self.push_env.action_space)
@@ -265,13 +317,10 @@ class PushLightZeroEnv(BaseEnv):
         remaining = 1.0 - (float(state['num_pushes']) / float(self.push_env.max_pushes))
         remaining_plane = np.full_like(grid, np.clip(remaining, 0.0, 1.0), dtype=np.float32)
 
-        # accumulated length, normalized the same way the reward normalizes it
-        #TODO check for self.push_env.max_pushes instead (also in push_environment_v1_upd.py)
-        if state['num_pushes']:
-            max_length_tot = (np.sqrt(2) * self.grid_size + max(self.delta_s_options)) * state['num_pushes']
-            length_norm = np.clip(state['length'] / max_length_tot, 0.0, 1.0)
-        else:
-            length_norm = 0.0
+        # accumulated length, normalized with the same constant denominator the terminal
+        # reward uses (max_length * max_pushes), so the plane matches the length penalty.
+        max_length_tot = self.push_env.max_length * self.push_env.max_pushes
+        length_norm = np.clip(state['length'] / max_length_tot, 0.0, 1.0)
         length_plane = np.full_like(grid, length_norm, dtype=np.float32)
 
         # coverage so far (uses the total_occupied you're now serializing correctly)
@@ -293,13 +342,18 @@ class PushLightZeroEnv(BaseEnv):
     def _build_obs(self):
         action_mask = np.zeros(self.total_num_actions, dtype='int8')
         action_mask[self.legal_actions] = 1
-        return {
+        obs = {
             'observation': self.current_state()[1],
             'action_mask': action_mask,
             'board': self._encode_board_state(),
             'current_player_index': 0,
             'to_play': -1,
         }
+        if bool(self._cfg.get('emit_chance_label', False)):
+            # True chance label of the outcome that produced the CURRENT state (the collector
+            # stores it with this convention and the stochastic game buffer re-aligns by +1).
+            obs['chance'] = int(getattr(self.push_env, 'chance_label', 0))
+        return obs
 
     def _encode_board_state(self) -> np.ndarray:
         state = self.push_env.current_state
@@ -327,7 +381,7 @@ class PushLightZeroEnv(BaseEnv):
         if flat.size != expected_size:
             raise ValueError(
                 f'Invalid init_state size {flat.size}; expected {expected_size} '
-                f'(6 scalar state values + {self.grid_size * self.grid_size} grid cells).'
+                f'(5 scalar state values + {self.grid_size * self.grid_size} grid cells).'
             )
 
         header = flat[:6]
