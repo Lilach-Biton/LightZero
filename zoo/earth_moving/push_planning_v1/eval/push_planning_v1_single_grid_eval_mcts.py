@@ -1,192 +1,218 @@
-import os
-import torch
-import numpy as np
-import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.use('Agg')   # Must be the very first matplotlib call — makes all figure
+                        # rendering go to memory (no display server needed).
+                        # Safe on headless servers and remote machines with X-forwarding.
 
-# LightZero / DI-engine imports
+import os
+import numpy as np
+import torch
+import matplotlib.pyplot as plt
+from pathlib import Path
+
 from ding.config import compile_config
 from ding.policy import create_policy
 from lzero.model.alphazero_model import AlphaZeroModel
 
-# Your custom environment and configuration
 from zoo.earth_moving.push_planning_v1.config.push_planning_v1_alphazero_config import main_config, create_config
-# from envs.push_lightzero_env import PushLightZeroEnv
 from ding.utils import ENV_REGISTRY
 
 
-def plot_initial_grid(grid_path):
-    """Loads and plots the initial grid numpy array."""
+# ─────────────────────────────────────────────────────────────────────────────
+# Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _save_png(frame: np.ndarray, path: Path) -> None:
+    """Save a uint8 RGB (H×W×3) array to PNG — no plt.show(), no display."""
+    from PIL import Image
+    Image.fromarray(frame).save(str(path))
+
+
+def save_gif(frames: list, path: Path, duration_ms: int = 700) -> None:
+    """Save a list of uint8 RGB arrays as an animated GIF."""
+    from PIL import Image
+    imgs = [Image.fromarray(f) for f in frames]
+    imgs[0].save(
+        str(path),
+        save_all=True,
+        append_images=imgs[1:],
+        duration=duration_ms,
+        loop=0,
+    )
+    print(f"Saved GIF ({len(imgs)} frames, {duration_ms} ms/frame): {path}")
+
+
+def plot_initial_grid(grid_path: str) -> np.ndarray:
+    """Load and save a visualization of the initial grid (no display)."""
     print(f"Loading initial grid from: {grid_path}")
     grid = np.load(grid_path)
-    
-    plt.figure(figsize=(6, 6))
-    plt.title("Initial Occupancy Grid")
-    plt.imshow(grid, cmap='viridis', interpolation='nearest')
-    plt.colorbar(label='Occupancy')
-    
-    # Save the plot to a file instead of showing it
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.set_title("Initial Occupancy Grid")
+    im = ax.imshow(grid, cmap='viridis', interpolation='nearest')
+    fig.colorbar(im, ax=ax, label='Occupancy')
     save_path = "initial_grid_output.png"
-    plt.savefig(save_path)
-    print(f"Saved visualization to: {save_path}")
-    plt.close()
-    
+    fig.savefig(save_path)
+    plt.close(fig)
+    print(f"Saved initial grid visualization: {save_path}")
     return grid
 
-def run_evaluation(grid_path, checkpoint_path=None):
-    # 1. Update config to use your specific grid
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main evaluation
+# ─────────────────────────────────────────────────────────────────────────────
+
+def run_evaluation(grid_path: str, checkpoint_path: str = None):
+    # 1. Pin the grid in the config
     main_config.env.initial_grid_path = grid_path
-    main_config.env.top_view_image_path = None # Force it to use the grid
+    main_config.env.top_view_image_path = None
+    main_config.env.multi_initial_grids_path = None
 
-    # Override simulations just for this inference run
-    # main_config.policy.mcts.num_simulations = 20000
+    # 2. Save initial grid PNG
+    plot_initial_grid(grid_path)
 
-    # Crank up the exploration constant (Default is 1.25)
-    # Setting this to 5.0 or 10.0 forces the MCTS to heavily prioritize unvisited nodes
-    # main_config.policy.mcts.pb_c_init = 10.0
-    # main_config.policy.mcts.pb_c_init = 0.05
-    
-    # 2. Plot the grid
-    # plot_initial_grid(grid_path)
-
-    # 3. Compile the config to inject all missing DI-engine defaults
-    # This automatically adds missing flags like 'on_policy' to prevent errors!
+    # 3. Compile config (injects all DI-Engine defaults)
     main_config.policy.type = 'alphazero'
     main_config.policy.on_policy = False
-    
     cfg = compile_config(
-        main_config,
-        seed=42,
-        env=None,
-        auto=True,
-        create_cfg=create_config,
-        save_cfg=False
+        main_config, seed=42, env=None, auto=True,
+        create_cfg=create_config, save_cfg=False,
     )
 
-    # 4. Initialize the Environment
-    # env = PushLightZeroEnv(cfg.env)
+    # 4. Environment
     env = ENV_REGISTRY.get('push_lightzero')(cfg.env)
-    
-    # 5. Initialize the Neural Network Model
+
+    # 5. Model + checkpoint
     model = AlphaZeroModel(**cfg.policy.model)
-    
     if checkpoint_path and os.path.exists(checkpoint_path):
-        print(f"Loading trained model weights from {checkpoint_path}...")
+        print(f"Loading checkpoint: {checkpoint_path}")
         state_dict = torch.load(checkpoint_path, map_location='cpu')
         model.load_state_dict(state_dict['model'])
     else:
-        print("No checkpoint provided. Running MCTS with an untrained network (Random Weights).")
+        print("No checkpoint — running with untrained (random) weights.")
 
-    # 6. Initialize the Policy using the safe create_policy registry
-    cfg.policy.create_cfg = create_config 
+    # 6. Policy
+    cfg.policy.create_cfg = create_config
     cfg.policy.full_cfg = cfg
-    
     policy = create_policy(cfg.policy, model=model, enable_field=['eval']).eval_mode
 
-    # 7. Start the Inference Loop
+    # 7. Output directory
+    ckpt_tag = Path(checkpoint_path).parent.parent.name if checkpoint_path else 'no_ckpt'
+    out_dir = Path('render_output') / ckpt_tag
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Saving frames to: {out_dir}")
+
+    # ── Episode loop ──────────────────────────────────────────────────────────
     obs = env.reset()
     done = False
     step = 0
     total_reward = 0.0
+    gif_frames: list = []
+    completed_pushes: list = []  # (start_point, direction) for each executed push
 
-    # --- PRINT CONFIGURATION CHECKS ---
-    print("\n--- MCTS Configuration ---")
-    print(f"Algorithm Type: {cfg.policy.type}")
-    print(f"Simulations per Step: {cfg.policy.mcts.num_simulations}")
-    
-    print("\n--- Full Compiled Dictionary ---")
-    import pprint
-    pprint.pprint(cfg)
-    # ----------------------------------
-    print("\n--- Starting Episode ---")
-    # env.render(mode='state_realtime_mode') 
-    # env.render(mode='image_realtime_mode') 
+    print(f"\n--- MCTS: {cfg.policy.mcts.num_simulations} simulations/step ---")
+    env.render(mode='state_realtime_mode')
+
+    # Frame 0: initial state before any push
+    grid0 = env.push_env.current_state['grid_mask'].copy()
+    cov0  = env.push_env.compute_coverage(grid0)
+    f0 = env.push_env.render_frame_to_array(grid0, title='Initial State', coverage=cov0)
+    gif_frames.append(f0)
+    _save_png(f0, out_dir / 'step_00_initial.png')
 
     while not done:
-        # Pass the observation into the batched evaluator dictionary format
-        eval_obs = {0: obs}
-        
-        # Run 50 MCTS simulations
-        policy_output = policy.forward(eval_obs)
-
-        # Extract the chosen action
+        # ── Policy forward ───────────────────────────────────────────────────
+        policy_output = policy.forward({0: obs})
         action = policy_output[0]['action']
-        # Extract MCTS visit distribution for debugging
         mcts_probs = policy_output[0].get('probs')
-        
-        # --- DEBUG: PEEK INSIDE THE MCTS TREE ---
+
+        # MCTS visit-count debug
         if mcts_probs is not None:
-            # FORCE IT TO BE A NUMPY ARRAY FIRST
             mcts_probs = np.array(mcts_probs)
-            
-            # Find every single action that the tree decided to explore
-            visited_actions = np.where(mcts_probs > 0)[0]
-            
-            # Sort them from most visited to least visited
-            sorted_visited = visited_actions[np.argsort(mcts_probs[visited_actions])[::-1]]
-            
-            print(f"\n--- MCTS Tree Root Node (Step {step + 1}) ---")
-            print(f"Total branches explored: {len(sorted_visited)} / {len(mcts_probs)}")
-            
-            # Print the top 10 most explored branches
-            for a in sorted_visited[:10]:
-                visit_count = mcts_probs[a] * cfg.policy.mcts.num_simulations
-                print(f" |-- Branch (Action {a:03d}) : traversed ~{visit_count:.0f} times")
-            
-            if len(sorted_visited) > 10:
-                print(f" |-- ... and {len(sorted_visited) - 10} other branches.")
-        # ----------------------------------------
-        
-        # Extract the chosen action
-        # action = policy_output[0]['action']
-        
-        # Execute the action in the environment
+            visited = np.where(mcts_probs > 0)[0]
+            sorted_v = visited[np.argsort(mcts_probs[visited])[::-1]]
+            print(f"\n--- MCTS Root (Step {step + 1}) ---")
+            print(f"Branches explored: {len(sorted_v)} / {len(mcts_probs)}")
+            for a in sorted_v[:10]:
+                print(f" |-- Action {a:03d}: ~{mcts_probs[a] * cfg.policy.mcts.num_simulations:.0f} visits")
+            if len(sorted_v) > 10:
+                print(f" |-- ... and {len(sorted_v) - 10} more.")
+
+        # ── Compute push geometry BEFORE stepping ────────────────────────────
+        s_idx_now  = env.push_env.current_state['s_idx']
+        # _decode_action returns (delta_s, theta, shovel) for both the 2-tuple (flat) and
+        # 3-tuple (enable_angled_shovel) action spaces; carry shovel so render draws the blade.
+        delta_s, theta, shovel = env.push_env._decode_action(action)
+        sp, _, alpha   = env.push_env.transform_push_to_normed_world(s_idx_now, delta_s, theta)
+        direction      = np.array([np.cos(alpha), np.sin(alpha)])
+        push_geom      = (sp, direction, shovel)
+
+        grid_before = env.push_env.current_state['grid_mask'].copy()
+        cov_before  = env.push_env.compute_coverage(grid_before)
+
+        # "Before" frame: grid + current push overlay (orange) + past pushes (blue)
+        f_before = env.push_env.render_frame_to_array(
+            grid_before,
+            current_push=push_geom,
+            pushes=completed_pushes,
+            title=f'Push {step + 1}: About to Execute',
+            coverage=cov_before,
+        )
+        gif_frames.append(f_before)
+        _save_png(f_before, out_dir / f'step_{step + 1:02d}_before.png')
+
+        # ── Execute push ─────────────────────────────────────────────────────
         timestep = env.step(action)
-        
-        obs = timestep.obs
-        reward = timestep.reward.item()
-        done = timestep.done
+        obs    = timestep.obs
+        reward = float(timestep.reward)
+        done   = timestep.done
         total_reward += reward
         step += 1
-        
-        delta_s, theta = env.push_env.action_space[action]
-        print(f"\nStep {step} Executed: Action={action}, Delta_s={delta_s:.4f}, Theta={theta:.4f}, Reward={reward:.4f}")
-        
-        # Render the state and the physical drawing
-        # env.render(mode='state_realtime_mode')
-        # env.render(mode='image_savefile_mode')
-        # env.render(mode='image_realtime_mode')
 
-    print("\n--- Episode Finished ---")
-    print(f"Total Steps: {step}")
-    print(f"Total Reward (Return): {total_reward:.4f}")
-    
+        print(f"\nStep {step}: action={action}  delta_s={delta_s:.3f}  "
+              f"theta={theta:.3f}  reward={reward:.4f}")
+        env.render(mode='state_realtime_mode')
+
+        # "After" frame: grid after push, all executed pushes shown in blue
+        completed_pushes.append(push_geom)
+        grid_after = env.push_env.current_state['grid_mask'].copy()
+        cov_after  = env.push_env.compute_coverage(grid_after)
+
+        f_after = env.push_env.render_frame_to_array(
+            grid_after,
+            pushes=completed_pushes,
+            title=f'Push {step}: Done  reward={reward:.3f}',
+            coverage=cov_after,
+        )
+        gif_frames.append(f_after)
+        _save_png(f_after, out_dir / f'step_{step:02d}_after.png')
+
+    print(f"\n--- Episode Finished ---")
+    print(f"Total steps:  {step}")
+    print(f"Total reward: {total_reward:.4f}")
+
+    # Save animated GIF: initial → (before → after) × num_pushes
+    save_gif(gif_frames, out_dir / 'episode.gif', duration_ms=700)
     env.close()
 
-if __name__ == "__main__":
-    # Pointing to the file you successfully loaded in your error log
-    script_dir = os.path.dirname(os.path.abspath(__file__))
 
+# ─────────────────────────────────────────────────────────────────────────────
+if __name__ == "__main__":
+    script_dir = os.path.dirname(os.path.abspath(__file__))
     root_dir = script_dir
     for _ in range(6):
         root_dir = os.path.dirname(root_dir)
 
-    # dummy_grid_path = os.path.join(root_dir, "clutter", "alphazero", "data", "simple_1_rect.npy")
-    # dummy_grid_path = os.path.join(root_dir, "clutter", "alphazero", "data", "deterministic", "simple_1_rect.npy")
-    # dummy_grid_path = os.path.join(root_dir, "clutter", "alphazero", "data", "deterministic", "simple_1_rect_45.npy")
-    dummy_grid_path = os.path.join(root_dir, "clutter", "alphazero", "data", "deterministic", "1_rect_occupancy_grids", "occ_0000.npy")
+    grid_path = os.path.join(
+        # root_dir, "clutter", "alphazero", "data", "deterministic", "eval_grids", "simple_1_rect.npy"
+        # root_dir, "clutter", "alphazero", "data", "deterministic", "eval_grids", "simple_1_rect_45.npy"
+        root_dir, "clutter", "alphazero", "data", "deterministic", "1_rect_occupancy_grids", "occ_0000.npy"
+    )
 
-    print(f"Checking for file at: {dummy_grid_path}")
-    # trained_checkpoint = None 
-    trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns400_upcNone_ew0.01_seed0_260603_062855/ckpt/ckpt_best.pth.tar'
-    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns1000_upcNone_ew0.01_seed0/ckpt/ckpt_best.pth.tar'
-    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns400_upc200_ew0.01_seed0_260602_115917/ckpt/ckpt_best.pth.tar'
-    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns400_upc200_ew0.01_seed0_260602_135522/ckpt/ckpt_best.pth.tar'
-    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns400_upc200_ew0.01_seed0_260601_192052/ckpt/ckpt_best.pth.tar'
-    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns200_upcNone_ew0.01_seed0_260601_013343/ckpt/ckpt_best.pth.tar'
-    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns200_upc10_ew0.0_seed0_260519_123852/ckpt/ckpt_best.pth.tar'
-    # trained_checkpoint = './data_az/push_planning_v1_alphazero_ns200_upc3_seed0_260513_204909/ckpt/iteration_0.pth.tar'
-    # trained_checkpoint = './data_az/push_planning_v1_alphazero_ns200_upc3_seed0_260513_222633/ckpt/ckpt_best.pth.tar'
-    # trained_checkpoint = './data_az/push_planning_v1_alphazero_ns200_upc3_seed0/ckpt/ckpt_best.pth.tar'
-    # trained_checkpoint = './data_az/push_planning_v1_alphazero_ns200_upc10_seed0_260511_234058/ckpt/ckpt_best.pth.tar'
+
+    print(f"Grid: {grid_path}")
+
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns200_upc10_ew0.01_lr00003_rn01_100grid_seed0/ckpt/ckpt_best.pth.tar'
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns200_upc10_ew0.01_lr00003_rn01_100grid_seed0_260610_192613/ckpt/ckpt_best.pth.tar'
+    # trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns200_upc10_ew0.01_lr0001_rn01_100grid_seed0/ckpt/ckpt_best.pth.tar'
+    trained_checkpoint = './data_az/push_planning_v1_alphazero_sFalse_ns200_upc10_ew0.01_lr0001_rn01_100grid_seed0_260610_154353/ckpt/ckpt_best.pth.tar'
     
-    run_evaluation(grid_path=dummy_grid_path, checkpoint_path=trained_checkpoint)
+    run_evaluation(grid_path=grid_path, checkpoint_path=trained_checkpoint)
