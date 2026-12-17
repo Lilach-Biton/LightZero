@@ -45,6 +45,8 @@ class MuZeroModel(nn.Module):
         downsample: bool = False,
         norm_type: Optional[str] = 'BN',
         discrete_action_encoding_type: str = 'one_hot',
+        action_encoding_table_path: Optional[str] = None,
+        action_theta_bins: int = 9,
         analysis_sim_norm: bool = False,
         *args,
         **kwargs
@@ -84,11 +86,14 @@ class MuZeroModel(nn.Module):
                 defaults to True. This option is often used in video games like Atari. In board games like go, \
                 we don't need this module.
             - norm_type (:obj:`str`): The type of normalization in networks. defaults to 'BN'.
-            - discrete_action_encoding_type (:obj:`str`): The type of encoding for discrete action. Default sets it to 'one_hot'. options = {'one_hot', 'not_one_hot'}
+            - discrete_action_encoding_type (:obj:`str`): The type of encoding for discrete action. Default sets it to 'one_hot'. options = {'one_hot', 'not_one_hot', 'spatial', 'structured'}
+            - action_encoding_table_path (:obj:`Optional[str]`): Path to a .npy of shape (action_space_size, H, W) \
+                with one precomputed spatial mask per action; required when discrete_action_encoding_type='spatial'.
             - analysis_sim_norm (:obj:`bool`): Whether to enable analysis within the sim_norm of hidden states in the model, the default setting is False.
         """
         super(MuZeroModel, self).__init__()
-        assert discrete_action_encoding_type in ['one_hot', 'not_one_hot'], discrete_action_encoding_type
+        assert discrete_action_encoding_type in ['one_hot', 'not_one_hot', 'spatial', 'structured'], \
+            discrete_action_encoding_type
 
         if isinstance(observation_shape, int) or len(observation_shape) == 1:
             # for vector obs input, e.g. classical control and box2d environments
@@ -109,6 +114,37 @@ class MuZeroModel(nn.Module):
             self.action_encoding_dim = action_space_size
         elif self.discrete_action_encoding_type == 'not_one_hot':
             self.action_encoding_dim = 1
+        elif self.discrete_action_encoding_type == 'spatial':
+            # One plane per action holding a precomputed spatial mask (e.g. the swath an
+            # earth-moving push covers on the grid), aligned with the latent state's HxW.
+            # Requires downsample=False (latent must keep the observation's spatial layout)
+            # and STATE-INDEPENDENT action semantics (see env absolute_actions).
+            import numpy as np
+            assert action_encoding_table_path is not None, \
+                "discrete_action_encoding_type='spatial' requires action_encoding_table_path"
+            assert not downsample, "'spatial' action encoding requires downsample=False"
+            table = np.load(action_encoding_table_path).astype('float32')
+            assert table.shape == (action_space_size, observation_shape[-2], observation_shape[-1]), \
+                f"action table shape {table.shape} != {(action_space_size, observation_shape[-2], observation_shape[-1])}"
+            # Registered as a buffer so it follows the model across devices (not a parameter).
+            self.register_buffer('action_encoding_table', torch.from_numpy(table))
+            self.action_encoding_dim = 1
+        elif self.discrete_action_encoding_type == 'structured':
+            # Geometric coordinates of a (boundary offset, theta) push action as 4 wrap-correct
+            # features: [sin(2*pi*delta/n_delta), cos(...), sin(2*theta), cos(2*theta)].
+            # Nearby pushes get nearby encodings (unlike an arbitrary scalar id) without any
+            # env change; theta uses period pi because theta and theta+pi are the same push.
+            # Index convention: action = delta_idx * action_theta_bins + theta_idx.
+            assert action_space_size % action_theta_bins == 0, (action_space_size, action_theta_bins)
+            n_delta = action_space_size // action_theta_bins
+            a = torch.arange(action_space_size)
+            phi = 2 * math.pi * (torch.div(a, action_theta_bins, rounding_mode='floor').float()) / n_delta
+            theta = math.pi * (a % action_theta_bins).float() / (action_theta_bins - 1)
+            structured = torch.stack(
+                [torch.sin(phi), torch.cos(phi), torch.sin(2 * theta), torch.cos(2 * theta)], dim=1
+            )
+            self.register_buffer('structured_action_table', structured)
+            self.action_encoding_dim = 4
         self.proj_hid = proj_hid
         self.proj_out = proj_out
         self.pred_hid = pred_hid
@@ -363,6 +399,20 @@ class MuZeroModel(nn.Module):
             action_encoding = action.expand(
                 latent_state.shape[0], 1, latent_state.shape[2], latent_state.shape[3]
             ) / self.action_space_size
+
+        elif self.discrete_action_encoding_type == 'spatial':
+            # Look up the precomputed spatial mask of each action: one (H, W) plane showing
+            # WHERE the action acts, in the same coordinates as the latent state.
+            # action: (batch_size,) or (batch_size, 1) -> (batch_size, 1, H, W)
+            action_encoding = self.action_encoding_table[action.long().view(-1)].unsqueeze(1)
+
+        elif self.discrete_action_encoding_type == 'structured':
+            # Broadcast the 4 geometric action features as constant planes.
+            # action: (batch_size,) or (batch_size, 1) -> (batch_size, 4, H, W)
+            feats = self.structured_action_table[action.long().view(-1)]
+            action_encoding = feats.unsqueeze(-1).unsqueeze(-1).expand(
+                feats.shape[0], feats.shape[1], latent_state.shape[2], latent_state.shape[3]
+            )
 
         # state_action_encoding shape: (batch_size, latent_state[1] + action_dim, latent_state[2], latent_state[3]) or
         # (batch_size, latent_state[1] + action_space_size, latent_state[2], latent_state[3]) depending on the discrete_action_encoding_type.
