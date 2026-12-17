@@ -810,4 +810,7 @@ class MuZeroGameBuffer(GameBuffer):
         for i in range(len(indices)):
             if metas['make_time'][i] > self.clear_time:
                 idx, prio = indices[i], metas['batch_priorities'][i]
-                self.game_pos_priorities[idx] = prio
+                # a transient NaN/inf value prediction must not enter the priority array —
+                # one bad entry poisons the whole PER distribution (and max_prio for new data)
+                if np.isfinite(prio):
+                    self.game_pos_priorities[idx] = prio

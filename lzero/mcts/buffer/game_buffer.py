@@ -121,6 +121,16 @@ class GameBuffer(ABC, object):
             # If priority is not used, set all priorities to 1
             self.game_pos_priorities = np.ones_like(self.game_pos_priorities)
 
+        # A single non-finite priority (e.g. from a transient NaN value prediction in the learner
+        # or collector) would poison the whole distribution below (probs /= probs.sum() -> all
+        # NaN -> np.random.choice raises "probabilities contain NaN"). Repair in place.
+        if not np.all(np.isfinite(self.game_pos_priorities)):
+            finite = self.game_pos_priorities[np.isfinite(self.game_pos_priorities)]
+            fill = finite.max() if finite.size > 0 else 1.0
+            self.game_pos_priorities = np.where(
+                np.isfinite(self.game_pos_priorities), self.game_pos_priorities, fill
+            )
+
         # +1e-6 for numerical stability
         probs = self.game_pos_priorities ** self._alpha + 1e-6
         probs /= probs.sum()
@@ -434,6 +444,14 @@ class GameBuffer(ABC, object):
 
         if not self._cfg.use_priority:
             self.game_pos_priorities = np.ones_like(self.game_pos_priorities)
+
+        # Repair non-finite priorities before normalizing (see _sample_orig_data).
+        if not np.all(np.isfinite(self.game_pos_priorities)):
+            finite = self.game_pos_priorities[np.isfinite(self.game_pos_priorities)]
+            fill = finite.max() if finite.size > 0 else 1.0
+            self.game_pos_priorities = np.where(
+                np.isfinite(self.game_pos_priorities), self.game_pos_priorities, fill
+            )
 
         # Add a small constant for numerical stability
         probs = self.game_pos_priorities ** self._alpha + 1e-6
