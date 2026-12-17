@@ -39,6 +39,9 @@ class StochasticMuZeroModel(nn.Module):
             last_linear_layer_init_zero: bool = True,
             state_norm: bool = False,
             downsample: bool = False,
+            discrete_action_encoding_type: str = 'not_one_hot',
+            action_encoding_table_path: Optional[str] = None,
+            chance_encoding_type: str = 'scalar',
             *args,
             **kwargs
     ):
@@ -79,6 +82,19 @@ class StochasticMuZeroModel(nn.Module):
             - downsample (:obj:`bool`): Whether to do downsampling for observations in ``representation_network``, \
                 defaults to True. This option is often used in video games like Atari. In board games like go, \
                 we don't need this module.
+            - discrete_action_encoding_type (:obj:`str`): How the ACTION enters the afterstate dynamics network. \
+                'not_one_hot' (upstream default) = a single plane holding action/action_space_size; \
+                'spatial' = look up a precomputed per-action mask aligned with the latent's HxW \
+                (same semantics as in ``muzero_model.py``; requires env absolute_actions=True).
+            - action_encoding_table_path (:obj:`Optional[str]`): Path to a .npy of shape \
+                (action_space_size, H, W); required when discrete_action_encoding_type='spatial'.
+            - chance_encoding_type (:obj:`str`): How the CHANCE code enters the chance dynamics network. \
+                'scalar' (upstream default) = a single plane holding code/chance_space_size (imposes a \
+                fake ordinal structure on learned codes, and being an int path it cannot carry gradient); \
+                'one_hot' = chance_space_size constant planes. The one_hot path accepts either int codes \
+                (search/inference) or a float (B, chance_space_size) straight-through one-hot (training), \
+                which is what lets the chance encoder receive gradient through the dynamics — required \
+                for policy flag train_chance_encoder=True.
         """
         super(StochasticMuZeroModel, self).__init__()
         self.categorical_distribution = categorical_distribution
@@ -91,6 +107,32 @@ class StochasticMuZeroModel(nn.Module):
 
         self.action_space_size = action_space_size
         self.chance_space_size = chance_space_size
+
+        # Action encoding for the (latent_state, action) -> afterstate dynamics. Only the ACTION
+        # path gets the 'spatial' option: chance codes are learned symbols with no spatial meaning,
+        # so the chance dynamics encodes its code per chance_encoding_type instead ('scalar' plane
+        # or 'one_hot' planes). Both action encodings add exactly one plane, so the afterstate
+        # dynamics keeps its (num_channels + 1) input.
+        assert discrete_action_encoding_type in ['not_one_hot', 'spatial'], \
+            f"StochasticMuZeroModel supports 'not_one_hot' or 'spatial' action encoding, got {discrete_action_encoding_type}"
+        self.discrete_action_encoding_type = discrete_action_encoding_type
+        if self.discrete_action_encoding_type == 'spatial':
+            import numpy as np
+            assert action_encoding_table_path is not None, \
+                "discrete_action_encoding_type='spatial' requires action_encoding_table_path"
+            assert not downsample, "'spatial' action encoding requires downsample=False"
+            table = np.load(action_encoding_table_path).astype('float32')
+            assert table.shape == (action_space_size, observation_shape[-2], observation_shape[-1]), \
+                f"action table shape {table.shape} != {(action_space_size, observation_shape[-2], observation_shape[-1])}"
+            # Registered as a buffer so it follows the model across devices (not a parameter).
+            self.register_buffer('action_encoding_table', torch.from_numpy(table))
+        assert chance_encoding_type in ['scalar', 'one_hot'], \
+            f"StochasticMuZeroModel supports 'scalar' or 'one_hot' chance encoding, got {chance_encoding_type}"
+        self.chance_encoding_type = chance_encoding_type
+        # Loud init lines: this model swallows unknown kwargs, so a typo'd encoding config would
+        # otherwise be silently ignored — grep the run log for these lines before analyzing.
+        print(f"[StochasticMuZeroModel] discrete_action_encoding_type={self.discrete_action_encoding_type}")
+        print(f"[StochasticMuZeroModel] chance_encoding_type={self.chance_encoding_type}")
 
         self.proj_hid = proj_hid
         self.proj_out = proj_out
@@ -127,14 +169,19 @@ class StochasticMuZeroModel(nn.Module):
         self.chance_encoder = ChanceEncoder(
             observation_shape, chance_space_size
         )
+        # The chance dynamics input is the afterstate plus the encoded chance code:
+        # one plane for 'scalar', chance_space_size planes for 'one_hot'. The network is told
+        # how many encoding planes to strip for its residual link.
+        chance_encoding_channels = chance_space_size if self.chance_encoding_type == 'one_hot' else 1
         self.dynamics_network = DynamicsNetwork(
             num_res_blocks,
-            num_channels + 1,
+            num_channels + chance_encoding_channels,
             reward_head_channels,
             reward_head_hidden_channels,
             self.reward_support_size,
             flatten_input_size_for_reward_head,
             last_linear_layer_init_zero=self.last_linear_layer_init_zero,
+            action_encoding_channels=chance_encoding_channels,
         )
         self.prediction_network = PredictionNetwork(
             observation_shape,
@@ -347,31 +394,47 @@ class StochasticMuZeroModel(nn.Module):
                 latent state, W_ is the width of latent state.
             - reward (:obj:`torch.Tensor`): :math:`(B, reward_support_size)`, where B is batch_size.
         """
-        # NOTE: the discrete action encoding type is important for some environments
+        # NOTE: the chance encoding type is important: 'one_hot' is the only encoding through
+        # which the chance encoder can receive gradient (see train_chance_encoder in the policy).
 
-        # discrete action space
-        # the final action_encoding shape is (batch_size, 1, latent_state[2], latent_state[3]), e.g. (8, 1, 4, 1).
-        action_encoding = (
-            torch.ones((
-                latent_state.shape[0],
-                1,
-                latent_state.shape[2],
-                latent_state.shape[3],
-            )).to(action.device).float()
-        )
-        if len(action.shape) == 2:
-            # (batch_size, action_dim) -> (batch_size, action_dim, 1)
-            # e.g.,  torch.Size([8, 1]) ->  torch.Size([8, 1, 1])
-            action = action.unsqueeze(-1)
-        elif len(action.shape) == 1:
-            # (batch_size,) -> (batch_size, action_dim=1, 1)
-            # e.g.,  -> torch.Size([8, 1]) ->  torch.Size([8, 1, 1])
-            action = action.unsqueeze(-1).unsqueeze(-1)
+        if self.chance_encoding_type == 'one_hot':
+            if action.dtype.is_floating_point and action.dim() == 2 and action.shape[1] == self.chance_space_size:
+                # Training path with train_chance_encoder=True: a straight-through one-hot
+                # (B, chance_space_size) — keep it as-is so gradient flows back to the encoder.
+                chance_one_hot = action
+            else:
+                # Search/inference (and true-label training) path: int codes of shape (B,) or (B, 1).
+                chance_one_hot = torch.nn.functional.one_hot(
+                    action.view(-1).long(), self.chance_space_size
+                ).float().to(latent_state.device)
+            # (B, chance_space_size) -> (B, chance_space_size, H, W): one constant plane per code.
+            action_encoding = chance_one_hot[:, :, None, None].expand(
+                -1, -1, latent_state.shape[2], latent_state.shape[3]
+            )
+        else:
+            # 'scalar' (upstream default)
+            # the final action_encoding shape is (batch_size, 1, latent_state[2], latent_state[3]), e.g. (8, 1, 4, 1).
+            action_encoding = (
+                torch.ones((
+                    latent_state.shape[0],
+                    1,
+                    latent_state.shape[2],
+                    latent_state.shape[3],
+                )).to(action.device).float()
+            )
+            if len(action.shape) == 2:
+                # (batch_size, action_dim) -> (batch_size, action_dim, 1)
+                # e.g.,  torch.Size([8, 1]) ->  torch.Size([8, 1, 1])
+                action = action.unsqueeze(-1)
+            elif len(action.shape) == 1:
+                # (batch_size,) -> (batch_size, action_dim=1, 1)
+                # e.g.,  -> torch.Size([8, 1]) ->  torch.Size([8, 1, 1])
+                action = action.unsqueeze(-1).unsqueeze(-1)
 
-        # action[:, 0, None, None] shape:  (batch_size, action_dim, 1, 1) e.g. (8, 1, 1, 1)
-        # the final action_encoding shape: (batch_size, 1, latent_state[2], latent_state[3]) e.g. (8, 1, 4, 1),
-        # where each element is normalized as action[i]/action_space_size
-        action_encoding = (action[:, 0, None, None] * action_encoding / self.chance_space_size)
+            # action[:, 0, None, None] shape:  (batch_size, action_dim, 1, 1) e.g. (8, 1, 1, 1)
+            # the final action_encoding shape: (batch_size, 1, latent_state[2], latent_state[3]) e.g. (8, 1, 4, 1),
+            # where each element is normalized as action[i]/action_space_size
+            action_encoding = (action[:, 0, None, None] * action_encoding / self.chance_space_size)
 
         # state_action_encoding shape: (batch_size, latent_state[1] + 1, latent_state[2], latent_state[3])
         state_action_encoding = torch.cat((latent_state, action_encoding), dim=1)
@@ -403,29 +466,35 @@ class StochasticMuZeroModel(nn.Module):
         """
         # NOTE: the discrete action encoding type is important for some environments
 
-        # discrete action space
-        # the final action_encoding shape is (batch_size, 1, latent_state[2], latent_state[3]), e.g. (8, 1, 4, 1).
-        action_encoding = (
-            torch.ones((
-                latent_state.shape[0],
-                1,
-                latent_state.shape[2],
-                latent_state.shape[3],
-            )).to(action.device).float()
-        )
-        if len(action.shape) == 2:
-            # (batch_size, action_dim) -> (batch_size, action_dim, 1)
-            # e.g.,  torch.Size([8, 1]) ->  torch.Size([8, 1, 1])
-            action = action.unsqueeze(-1)
-        elif len(action.shape) == 1:
-            # (batch_size,) -> (batch_size, action_dim=1, 1)
-            # e.g.,  -> torch.Size([8, 1]) ->  torch.Size([8, 1, 1])
-            action = action.unsqueeze(-1).unsqueeze(-1)
+        if self.discrete_action_encoding_type == 'spatial':
+            # Look up the precomputed spatial mask of each action: one (H, W) plane showing
+            # WHERE the action acts, in the same coordinates as the latent state.
+            # action: (batch_size,) or (batch_size, 1) -> (batch_size, 1, H, W)
+            action_encoding = self.action_encoding_table[action.long().view(-1)].unsqueeze(1)
+        else:
+            # 'not_one_hot' (upstream default): a single scalar plane.
+            # the final action_encoding shape is (batch_size, 1, latent_state[2], latent_state[3]), e.g. (8, 1, 4, 1).
+            action_encoding = (
+                torch.ones((
+                    latent_state.shape[0],
+                    1,
+                    latent_state.shape[2],
+                    latent_state.shape[3],
+                )).to(action.device).float()
+            )
+            if len(action.shape) == 2:
+                # (batch_size, action_dim) -> (batch_size, action_dim, 1)
+                # e.g.,  torch.Size([8, 1]) ->  torch.Size([8, 1, 1])
+                action = action.unsqueeze(-1)
+            elif len(action.shape) == 1:
+                # (batch_size,) -> (batch_size, action_dim=1, 1)
+                # e.g.,  -> torch.Size([8, 1]) ->  torch.Size([8, 1, 1])
+                action = action.unsqueeze(-1).unsqueeze(-1)
 
-        # action[:, 0, None, None] shape:  (batch_size, action_dim, 1, 1) e.g. (8, 1, 1, 1)
-        # the final action_encoding shape: (batch_size, 1, latent_state[2], latent_state[3]) e.g. (8, 1, 4, 1),
-        # where each element is normalized as action[i]/action_space_size
-        action_encoding = (action[:, 0, None, None] * action_encoding / self.action_space_size)
+            # action[:, 0, None, None] shape:  (batch_size, action_dim, 1, 1) e.g. (8, 1, 1, 1)
+            # the final action_encoding shape: (batch_size, 1, latent_state[2], latent_state[3]) e.g. (8, 1, 4, 1),
+            # where each element is normalized as action[i]/action_space_size
+            action_encoding = (action[:, 0, None, None] * action_encoding / self.action_space_size)
 
         # state_action_encoding shape: (batch_size, latent_state[1] + 1, latent_state[2], latent_state[3])
         state_action_encoding = torch.cat((latent_state, action_encoding), dim=1)
@@ -490,6 +559,7 @@ class DynamicsNetwork(nn.Module):
             flatten_input_size_for_reward_head: int,
             last_linear_layer_init_zero: bool = True,
             activation: Optional[nn.Module] = nn.ReLU(inplace=True),
+            action_encoding_channels: int = 1,
     ):
         """
         Overview:
@@ -507,22 +577,27 @@ class DynamicsNetwork(nn.Module):
                 reward mlp, default set it to True.
             - activation (:obj:`Optional[nn.Module]`): Activation function used in network, which often use in-place \
                 operation to speedup, e.g. ReLU(inplace=True).
+            - action_encoding_channels (:obj:`int`): How many of the input channels are the action/chance \
+                encoding (they are stripped for the residual link). 1 for the scalar/spatial action plane \
+                (upstream behavior); chance_space_size for the 'one_hot' chance encoding.
         """
         super().__init__()
         self.num_channels = num_channels
+        # The latent part of the input: everything except the trailing encoding planes.
+        self.latent_channels = num_channels - action_encoding_channels
         self.flatten_input_size_for_reward_head = flatten_input_size_for_reward_head
 
-        self.conv = nn.Conv2d(num_channels, num_channels - 1, kernel_size=3, stride=1, padding=1, bias=False)
-        self.bn = nn.BatchNorm2d(num_channels - 1)
+        self.conv = nn.Conv2d(num_channels, self.latent_channels, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn = nn.BatchNorm2d(self.latent_channels)
         self.resblocks = nn.ModuleList(
             [
                 ResBlock(
-                    in_channels=num_channels - 1, activation=activation, norm_type='BN', res_type='basic', bias=False
+                    in_channels=self.latent_channels, activation=activation, norm_type='BN', res_type='basic', bias=False
                 ) for _ in range(num_res_blocks)
             ]
         )
 
-        self.conv1x1_reward = nn.Conv2d(num_channels - 1, reward_head_channels, 1)
+        self.conv1x1_reward = nn.Conv2d(self.latent_channels, reward_head_channels, 1)
         self.bn_reward = nn.BatchNorm2d(reward_head_channels)
         self.fc_reward_head = MLP(
             self.flatten_input_size_for_reward_head,
@@ -549,8 +624,9 @@ class DynamicsNetwork(nn.Module):
                     height, width).
             - reward (:obj:`torch.Tensor`): The predicted reward, with shape (batch_size, output_support_size).
          """
-        # take the state encoding (latent_state),  state_action_encoding[:, -1, :, :] is action encoding
-        latent_state = state_action_encoding[:, :-1, :, :]
+        # take the state encoding (latent_state); the trailing action_encoding_channels planes
+        # are the action/chance encoding.
+        latent_state = state_action_encoding[:, :self.latent_channels, :, :]
         x = self.conv(state_action_encoding)
         x = self.bn(x)
 

@@ -163,6 +163,15 @@ class StochasticMuZeroPolicy(MuZeroPolicy):
         fixed_temperature_value=0.25,
         # (bool) Whether to use the true chance in MCTS. If False, use the predicted chance.
         use_ture_chance_label_in_chance_encoder=False,
+        # (bool) Only relevant when use_ture_chance_label_in_chance_encoder=False. Upstream (False), the
+        # learned chance encoder receives ZERO gradient: the dynamics is fed a non-differentiable int
+        # argmax code, the afterstate policy target is detached, and the non-detached commitment loss
+        # self-cancels through the straight-through estimator (identity backward), so weight decay slowly
+        # zeroes the encoder and every chance code collapses to a constant. True restores the paper's
+        # gradient paths (arXiv/OpenReview X6D9bAHhBQ1): feed the straight-through one-hot into the
+        # chance dynamics and detach the commitment target (VQ-VAE style). Requires
+        # model.chance_encoding_type='one_hot'.
+        train_chance_encoder=False,
         # (bool) Whether to add noise to roots during reanalyze process.
         reanalyze_noise=True,
 
@@ -271,6 +280,21 @@ class StochasticMuZeroPolicy(MuZeroPolicy):
         self.reward_inverse_scalar_transform_handle = InverseScalarTransform(self.reward_support, self._cfg.model.categorical_distribution)
 
         self.mse_loss = torch.nn.MSELoss()
+
+        # Guard against silently running the broken upstream learned-chance path (or a half-applied
+        # fix): grep the run log for these lines before analyzing any stochastic MuZero run.
+        if self._cfg.use_ture_chance_label_in_chance_encoder:
+            print("[StochasticMuZeroPolicy] chance mode: TRUE LABELS from env obs['chance'] (Option B)")
+        elif self._cfg.train_chance_encoder:
+            assert getattr(self._learn_model, 'chance_encoding_type', 'scalar') == 'one_hot', (
+                "train_chance_encoder=True requires model.chance_encoding_type='one_hot'; with 'scalar' "
+                "the straight-through one-hot cannot enter the chance dynamics and the encoder stays dead."
+            )
+            print("[StochasticMuZeroPolicy] chance mode: LEARNED codes, encoder TRAINS via ST gradient (Option A)")
+        else:
+            print("[StochasticMuZeroPolicy] chance mode: LEARNED codes but encoder gets NO gradient "
+                  "(upstream behavior — chance codes will collapse to a constant; the run degenerates "
+                  "to vanilla MuZero at 2x cost. Set train_chance_encoder=True unless this is intended.)")
 
     def _forward_learn(self, data: Tuple[torch.Tensor]) -> Dict[str, Union[float, int]]:
         """
@@ -398,7 +422,13 @@ class StochasticMuZeroPolicy(MuZeroPolicy):
                 true_chance_code = chance_batch[:, step_k]
                 true_chance_one_hot = chance_one_hot_batch[:, step_k]
                 chance_code = true_chance_code
+            elif self._cfg.train_chance_encoder:
+                # Paper-correct path: feed the straight-through one-hot into the chance dynamics.
+                # Forward it equals one_hot(argmax(chance_encoding)); backward is identity, so the
+                # reward/value/policy/SSL losses of later unroll steps train the chance encoder.
+                chance_code = chance_one_hot
             else:
+                # Upstream path: int argmax — non-differentiable, the encoder receives no gradient.
                 chance_code = torch.argmax(chance_encoding, dim=1).long().unsqueeze(-1)
             
             # unroll with the dynamics function: predict the next ``latent_state``, ``reward``,
@@ -463,7 +493,15 @@ class StochasticMuZeroPolicy(MuZeroPolicy):
                     # calculate the topK accuracy of afterstate_policy_logits and plot the topK accuracy curve.
                     plot_topk_accuracy(afterstate_policy_logits, true_chance_one_hot, topK_values)
 
-                commitment_loss += self.mse_loss(chance_encoding, chance_one_hot.float())
+                if self._cfg.train_chance_encoder:
+                    # VQ-VAE-style commitment: pull the encoding toward its own quantized code.
+                    # The target MUST be detached — without the detach, the straight-through
+                    # estimator's identity backward makes the two gradient terms cancel exactly
+                    # and this loss trains nothing.
+                    commitment_loss += self.mse_loss(chance_encoding, chance_one_hot.float().detach())
+                else:
+                    # Upstream: no detach + STE identity backward -> gradients self-cancel (dead loss).
+                    commitment_loss += self.mse_loss(chance_encoding, chance_one_hot.float())
 
             afterstate_value_loss += cross_entropy_loss(afterstate_value, target_value_categorical[:, step_k])
             value_loss += cross_entropy_loss(value, target_value_categorical[:, step_k + 1])
@@ -633,10 +671,10 @@ class StochasticMuZeroPolicy(MuZeroPolicy):
             ]
             if self._cfg.mcts_ctree:
                 # cpp mcts_tree
-                roots = MCTSCtree.roots(active_collect_env_num, legal_actions)
+                roots = MCTSCtree.roots(active_collect_env_num, legal_actions, self._cfg.model.chance_space_size)
             else:
                 # python mcts_tree
-                roots = MCTSPtree.roots(active_collect_env_num, legal_actions)
+                roots = MCTSPtree.roots(active_collect_env_num, legal_actions, self._cfg.model.chance_space_size)
 
             roots.prepare(self._cfg.root_noise_weight, noises, reward_roots, policy_logits, to_play)
             self._mcts_collect.search(roots, self._collect_model, latent_state_roots, to_play)
@@ -706,7 +744,7 @@ class StochasticMuZeroPolicy(MuZeroPolicy):
         output = {i: None for i in ready_env_id}
         with torch.no_grad():
             # data shape [B, S x C, W, H], e.g. {Tensor:(B, 12, 96, 96)}
-            network_output = self._collect_model.initial_inference(data)
+            network_output = self._eval_model.initial_inference(data)
             latent_state_roots, reward_roots, pred_values, policy_logits = mz_network_output_unpack(network_output)
 
             if not self._eval_model.training:
@@ -718,10 +756,10 @@ class StochasticMuZeroPolicy(MuZeroPolicy):
             legal_actions = [np.nonzero(action_mask[j])[0].tolist() for j in range(active_eval_env_num)]
             if self._cfg.mcts_ctree:
                 # cpp mcts_tree
-                roots = MCTSCtree.roots(active_eval_env_num, legal_actions)
+                roots = MCTSCtree.roots(active_eval_env_num, legal_actions, self._cfg.model.chance_space_size)
             else:
                 # python mcts_tree
-                roots = MCTSPtree.roots(active_eval_env_num, legal_actions)
+                roots = MCTSPtree.roots(active_eval_env_num, legal_actions, self._cfg.model.chance_space_size)
             roots.prepare_no_noise(reward_roots, policy_logits, to_play)
             self._mcts_eval.search(roots, self._eval_model, latent_state_roots, to_play)
 

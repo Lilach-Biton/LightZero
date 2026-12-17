@@ -75,18 +75,20 @@ class StochasticMuZeroMCTSPtree(object):
         self.reward_inverse_scalar_transform_handle = InverseScalarTransform(self.reward_support, self._cfg.model.categorical_distribution)
 
     @classmethod
-    def roots(cls: int, root_num: int, legal_actions: List[Any]) -> "stochastic_mz_ptree.Roots":
+    def roots(cls: int, root_num: int, legal_actions: List[Any],
+              chance_space_size: int = 2) -> "stochastic_mz_ptree.Roots":
         """
         Overview:
             Initializes a batch of roots to search parallelly later.
         Arguments:
             - root_num (:obj:`int`): the number of the roots in a batch.
             - legal_action_list (:obj:`List[Any]`): the vector of the legal actions for the roots.
-        
+            - chance_space_size (:obj:`int`): the number of chance outcomes a chance node expands.
+
         ..note::
             The initialization is achieved by the ``Roots`` class from the ``ptree_stochastic_mz`` module.
         """
-        return tree_stochastic_muzero.Roots(root_num, legal_actions)
+        return tree_stochastic_muzero.Roots(root_num, legal_actions, chance_space_size)
 
     def search(
             self,

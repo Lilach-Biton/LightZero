@@ -77,7 +77,9 @@ class Node:
             policy_values = torch.softmax(torch.tensor([policy_logits[a] for a in self.legal_actions]), dim=0).tolist()
             policy = {legal_action: policy_values[index] for index, legal_action in enumerate(self.legal_actions)}
             for action, prior in policy.items():
-                self.children[action] = Node(prior, is_chance=child_is_chance)
+                # NOTE: chance_space_size must be propagated, otherwise grandchildren chance nodes
+                # fall back to the default (2) and expand only outcomes {0, 1}.
+                self.children[action] = Node(prior, is_chance=child_is_chance, chance_space_size=self.chance_space_size)
         else:
             child_is_chance = True
             self.legal_actions = np.arange(len(policy_logits))
@@ -86,7 +88,7 @@ class Node:
             policy_values = torch.softmax(torch.tensor([policy_logits[a] for a in self.legal_actions]), dim=0).tolist()
             policy = {legal_action: policy_values[index] for index, legal_action in enumerate(self.legal_actions)}
             for action, prior in policy.items():
-                self.children[action] = Node(prior, is_chance=child_is_chance)
+                self.children[action] = Node(prior, is_chance=child_is_chance, chance_space_size=self.chance_space_size)
 
     def add_exploration_noise(self, exploration_fraction: float, noises: List[float]) -> None:
         """
@@ -220,13 +222,15 @@ class Roots:
         ``get_distributions``, ``get_values``
     """
 
-    def __init__(self, root_num: int, legal_actions_list: List) -> None:
+    def __init__(self, root_num: int, legal_actions_list: List, chance_space_size: int = 2) -> None:
         """
         Overview:
             Initializes an instance of the Roots class with the specified number of roots and legal actions.
         Arguments:
             - root_num (:obj:`int`): The number of roots.
             - legal_actions_list(:obj:`List`): A list of the legal actions for each root.
+            - chance_space_size (:obj:`int`): The number of chance outcomes a chance node expands. Must be
+                propagated down the tree: chance nodes expand ``np.arange(chance_space_size)`` children.
         """
         self.num = root_num
         self.root_num = root_num
@@ -235,10 +239,10 @@ class Roots:
         self.roots = []
         for i in range(self.root_num):
             if isinstance(legal_actions_list, list):
-                self.roots.append(Node(0, legal_actions_list[i]))
+                self.roots.append(Node(0, legal_actions_list[i], chance_space_size=chance_space_size))
             else:
                 # if legal_actions_list is int
-                self.roots.append(Node(0, np.arange(legal_actions_list)))
+                self.roots.append(Node(0, np.arange(legal_actions_list), chance_space_size=chance_space_size))
 
     def prepare(
             self,
