@@ -1,7 +1,10 @@
+import copy
 import os
 from functools import partial
+from pathlib import Path
 from typing import Optional, Tuple
 
+import numpy as np
 import torch
 import wandb
 from ding.config import compile_config
@@ -19,6 +22,30 @@ from lzero.worker import MuZeroEvaluator as Evaluator
 from tensorboardX import SummaryWriter
 
 from .utils import calculate_update_per_collect, random_collect
+
+
+def _load_fixed_eval_grids(env_cfg_base):
+    """Load held-out grids from cfg.env.fixed_eval_grids_path and build per-grid env cfgs."""
+    from easydict import EasyDict
+    grids_path = Path(env_cfg_base.fixed_eval_grids_path)
+    grid_files = sorted(grids_path.glob('*.npy'))
+    if not grid_files:
+        logging.warning(f'[train_muzero] fixed_eval_grids_path has no .npy files: {grids_path}')
+        return [], []
+
+    raw_optimal = getattr(env_cfg_base, 'fixed_grid_optimal_returns', None) or {}
+    grid_cfgs, optimal_returns = [], []
+    for gf in grid_files:
+        grid = np.load(str(gf))
+        gcfg = EasyDict(copy.deepcopy(dict(env_cfg_base)))
+        gcfg.initial_grid = grid
+        gcfg.multi_initial_grids_path = None
+        gcfg.initial_grid_path = None
+        gcfg.grid_id = gf.stem
+        grid_cfgs.append(gcfg)
+        optimal_returns.append(raw_optimal.get(gf.stem))
+    logging.info(f'[train_muzero] loaded {len(grid_cfgs)} fixed eval grids from {grids_path}')
+    return grid_cfgs, optimal_returns
 
 
 def train_muzero(
@@ -115,6 +142,11 @@ def train_muzero(
         exp_name=cfg.exp_name,
         policy_config=policy_config,
     )
+    # Load fixed held-out grids if configured
+    fixed_eval_grid_cfgs, fixed_grid_optimal_returns = [], []
+    if getattr(cfg.env, 'fixed_eval_grids_path', None):
+        fixed_eval_grid_cfgs, fixed_grid_optimal_returns = _load_fixed_eval_grids(evaluator_env_cfg[0])
+
     evaluator = Evaluator(
         eval_freq=cfg.policy.eval_freq,
         n_evaluator_episode=cfg.env.n_evaluator_episode,
@@ -123,7 +155,10 @@ def train_muzero(
         policy=policy.eval_mode,
         tb_logger=tb_logger,
         exp_name=cfg.exp_name,
-        policy_config=policy_config
+        policy_config=policy_config,
+        fixed_eval_grid_cfgs=fixed_eval_grid_cfgs,
+        fixed_grid_optimal_returns=fixed_grid_optimal_returns,
+        fixed_grid_env_fn=env_fn if fixed_eval_grid_cfgs else None,
     )
 
     # ==============================================================

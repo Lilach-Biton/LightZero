@@ -2,7 +2,7 @@ import copy
 import threading
 import time
 from collections import namedtuple
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -59,6 +59,9 @@ class MuZeroEvaluator(ISerialEvaluator):
             instance_name: str = 'evaluator',
             policy_config: Optional[EasyDict] = None,
             task_id: Optional[int] = None,
+            fixed_eval_grid_cfgs: Optional[List] = None,
+            fixed_grid_optimal_returns: Optional[List] = None,
+            fixed_grid_env_fn: Optional[Callable] = None,
     ) -> None:
         """
         Overview:
@@ -110,6 +113,9 @@ class MuZeroEvaluator(ISerialEvaluator):
         # MCTS+RL related core properties
         # ==============================================================
         self.policy_config = policy_config
+        self._fixed_eval_grid_cfgs = fixed_eval_grid_cfgs or []
+        self._fixed_grid_optimal_returns = fixed_grid_optimal_returns or []
+        self._fixed_grid_env_fn = fixed_grid_env_fn
 
     def reset_env(self, _env: Optional[BaseEnvManager] = None) -> None:
         """
@@ -190,6 +196,114 @@ class MuZeroEvaluator(ISerialEvaluator):
         self._last_eval_iter = train_iter
         return True
 
+    def _run_fixed_grid_eval(self, train_iter: int, envstep: int) -> None:
+        """Run one deterministic episode per held-out grid and log per-grid diagnostics to TensorBoard."""
+        self._policy.reset([0])
+        for i, grid_cfg in enumerate(self._fixed_eval_grid_cfgs):
+            grid_id = getattr(grid_cfg, 'grid_id', None) or str(i)
+            try:
+                env = self._fixed_grid_env_fn(cfg=grid_cfg)
+            except Exception as e:
+                self._logger.warning(f'[EVALUATOR] fixed_grid {grid_id}: env creation failed: {e}')
+                continue
+
+            obs = env.reset()
+            game_segment = GameSegment(
+                env.action_space,
+                game_segment_length=self.policy_config.game_segment_length,
+                config=self.policy_config,
+            )
+            game_segment.reset(
+                [to_ndarray(obs['observation']) for _ in range(self.policy_config.model.frame_stack_num)]
+            )
+            action_mask = to_ndarray(obs['action_mask'])
+            to_play_val = to_ndarray(obs['to_play'])
+
+            episode_return = 0.0
+            done = False
+            step_count = 0
+            first_pred_value = None
+            final_info = {}
+
+            self._policy.reset([0])
+            while not done:
+                stack_obs = game_segment.get_obs()
+                stack_obs = prepare_observation([stack_obs], self.policy_config.model.model_type)
+                stack_obs = torch.from_numpy(stack_obs).to(self.policy_config.device).float()
+
+                try:
+                    policy_output = self._policy.forward(
+                        stack_obs, [action_mask], [to_play_val], ready_env_id={0}
+                    )
+                except Exception as e:
+                    self._logger.warning(
+                        f'[EVALUATOR] fixed_grid {grid_id}: policy forward failed at step {step_count}: {e}'
+                    )
+                    break
+
+                out = policy_output[0]
+                action = out['action']
+
+                if step_count == 0:
+                    pv = out.get('searched_value') or out.get('predicted_value')
+                    if pv is not None:
+                        first_pred_value = float(pv)
+
+                timestep = env.step(action)
+                obs = timestep.obs
+                reward = float(timestep.reward)
+                done = bool(timestep.done)
+                episode_return += reward
+
+                game_segment.append(
+                    action, to_ndarray(obs['observation']), reward,
+                    action_mask, to_play_val, -1
+                )
+                action_mask = to_ndarray(obs['action_mask'])
+                to_play_val = to_ndarray(obs['to_play'])
+
+                if done:
+                    final_info = dict(timestep.info)
+                step_count += 1
+
+            env.close()
+
+            metrics = {
+                'episode_return': episode_return,
+                'final_coverage': float(final_info.get('final_coverage', final_info.get('coverage', 0.0))),
+                'total_path_length': float(final_info.get('total_path_length', 0.0)),
+                'num_pushes_used': int(final_info.get('num_pushes_used', 0)),
+                'success': float(final_info.get('success', 0.0)),
+            }
+            if first_pred_value is not None:
+                metrics['pred_value_at_start'] = first_pred_value
+                metrics['pred_value_error'] = first_pred_value - episode_return
+
+            optimal = None
+            if i < len(self._fixed_grid_optimal_returns):
+                optimal = self._fixed_grid_optimal_returns[i]
+            if optimal is not None and optimal != 0:
+                metrics['regret'] = float(optimal) - episode_return
+                metrics['fraction_of_optimal'] = episode_return / float(optimal)
+
+            prefix = f'{self._instance_name}_fixed/{grid_id}'
+            for key, val in metrics.items():
+                try:
+                    if not np.isfinite(float(val)):
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                self._tb_logger.add_scalar(f'{prefix}_iter/{key}', val, train_iter)
+                self._tb_logger.add_scalar(f'{prefix}_step/{key}', val, envstep)
+
+            self._logger.info(
+                f'[EVALUATOR] fixed_grid {grid_id}: return={episode_return:.4f}  '
+                f'coverage={metrics["final_coverage"]:.3f}  '
+                f'pushes={metrics["num_pushes_used"]}  '
+                f'success={metrics["success"]:.0f}' +
+                (f'  regret={metrics["regret"]:.4f}' if 'regret' in metrics else '')
+            )
+
     def eval(
             self,
             save_ckpt_fn: Optional[Callable] = None,
@@ -238,6 +352,8 @@ class MuZeroEvaluator(ISerialEvaluator):
             envstep_count = 0
             eval_monitor = VectorEvalMonitor(self._env.env_num, n_episode)
             env_nums = self._env.env_num
+            episode_diagnostics = []
+            step_entropies = []
 
             self._env.reset()
             self._policy.reset(task_id=self.task_id)
@@ -290,8 +406,19 @@ class MuZeroEvaluator(ISerialEvaluator):
                     # Get observations from ready environments.
                     obs = self._env.ready_obs
                     new_available_env_id = set(obs.keys()).difference(ready_env_id)
-                    ready_env_id = ready_env_id.union(set(list(new_available_env_id)[:remain_episode]))
+                    # Gate re-adding on monitor not finished, not on remain_episode.
+                    # remain_episode can hit 0 before the monitor fills when a fast env
+                    # overflows its per-env deque slot, leaving another env starved of starts.
+                    if not eval_monitor.is_finished():
+                        ready_env_id = ready_env_id.union(new_available_env_id)
                     remain_episode -= min(len(new_available_env_id), remain_episode)
+
+                    # Guard: all active episodes finished but eval_monitor not yet confirmed done
+                    # (can happen when multiple envs finish in the same timestep and the last
+                    #  episode's env was removed from ready_env_id before is_finished() was checked).
+                    if not ready_env_id:
+                        time.sleep(0.001)
+                        continue
 
                     # Prepare stacked observations and other inputs for the policy.
                     stack_obs = {env_id: game_segments[env_id].get_obs() for env_id in ready_env_id}
@@ -339,6 +466,11 @@ class MuZeroEvaluator(ISerialEvaluator):
                         timestep_dict[env_id] = timestep_dict_with_env_id.pop(env_id)
                         visit_entropy_dict[env_id] = visit_entropy_dict_with_env_id.pop(env_id)
 
+                    # Collect per-step visit entropy for aggregation
+                    for ve in visit_entropy_dict.values():
+                        if ve is not None:
+                            step_entropies.append(float(ve))
+
                     # ==============================================================
                     # Environment Interaction
                     # ==============================================================
@@ -376,17 +508,26 @@ class MuZeroEvaluator(ISerialEvaluator):
                                 f"current episode count: {eval_monitor.get_current_episode()}"
                             )
 
+                            # Collect task-level diagnostics from the terminal step
+                            diag = {}
+                            for key in ('final_coverage', 'total_path_length', 'num_pushes_used', 'success'):
+                                if key in episode_timestep.info:
+                                    diag[key] = float(episode_timestep.info[key])
+                            episode_diagnostics.append(diag)
+
                             # If there are more episodes to run than available environments, reset and reuse this one.
                             if n_episode > self._env_num:
                                 init_obs = self._env.ready_obs
-                                # Wait for the environment to be ready again.
-                                while len(init_obs.keys()) != self._env_num:
-                                    self._logger.info(f"Waiting for env {env_id} to reset. Current ready envs: {list(init_obs.keys())}")
+                                # Wait only for THIS env to reset — waiting for all envs deadlocks
+                                # when other envs are mid-episode (they appear in ready_obs only
+                                # after receiving their next action, which can't happen while we wait).
+                                while env_id not in init_obs:
                                     time.sleep(retry_waiting_time)
                                     init_obs = self._env.ready_obs
 
                                 new_available_env_id = set(init_obs.keys()).difference(ready_env_id)
-                                ready_env_id = ready_env_id.union(set(list(new_available_env_id)[:remain_episode]))
+                                if not eval_monitor.is_finished():
+                                    ready_env_id = ready_env_id.union(new_available_env_id)
                                 remain_episode -= min(len(new_available_env_id), remain_episode)
 
                                 # Re-initialize state for the new episode.
@@ -431,6 +572,19 @@ class MuZeroEvaluator(ISerialEvaluator):
             if episode_info is not None:
                 info.update(episode_info)
 
+            # --- Aggregate task-level diagnostics ---
+            for key in ('final_coverage', 'total_path_length', 'num_pushes_used', 'success'):
+                vals = [d[key] for d in episode_diagnostics if key in d]
+                if vals:
+                    info[f'mean_{key}'] = float(np.mean(vals))
+            if 'mean_success' in info:
+                info['success_rate'] = info['mean_success']
+
+            # --- Visit entropy ---
+            if step_entropies:
+                info['visit_entropy_mean'] = float(np.mean(step_entropies))
+                info['visit_entropy_std'] = float(np.std(step_entropies))
+
             logging.info(f'rank {self._rank}, self.task_id: {self.task_id}')
             self._logger.info(self._logger.get_tabulate_vars_hor(info))
 
@@ -453,6 +607,10 @@ class MuZeroEvaluator(ISerialEvaluator):
                 if save_ckpt_fn:
                     save_ckpt_fn('ckpt_best.pth.tar')
                 self._max_episode_return = mean_episode_return
+
+            # --- Fixed held-out grid evaluation ---
+            if self._fixed_eval_grid_cfgs and self._fixed_grid_env_fn is not None:
+                self._run_fixed_grid_eval(train_iter, envstep)
 
             # Check if the stop condition is met.
             stop_flag = mean_episode_return >= self._stop_value and train_iter > 0
