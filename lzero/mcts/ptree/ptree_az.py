@@ -20,6 +20,8 @@ import torch.nn as nn
 from ding.envs import BaseEnv
 from easydict import EasyDict
 
+from .minimax import MinMaxStats
+
 
 class Node(object):
     """
@@ -75,7 +77,7 @@ class Node(object):
         # Updates the sum of the values of all child nodes of this node.
         self._value_sum += value
 
-    def update_recursive(self, leaf_value: float, negate: bool = True) -> None:
+    def update_recursive(self, leaf_value: float, negate: bool = True, min_max_stats: "MinMaxStats" = None) -> None:
         """
         Overview:
             Update node information recursively.
@@ -89,15 +91,19 @@ class Node(object):
         Arguments:
             - leaf_value (:obj:`Float`): The value of the node.
             - negate (:obj:`bool`): Whether to negate the value during backpropagation.
+            - min_max_stats (:obj:`MinMaxStats`): If given, track the mean Q of every node on the backup path,
+              so that the UCB value term can be normalized to [0, 1] (MuZero-style).
         """
         # Update the current node's information.
         self.update(leaf_value)
+        if min_max_stats is not None:
+            min_max_stats.update(self.value)
         # If the current node is the root node, return.
         if self.is_root():
             return
         # Update the parent node's information recursively.
         # If negate is True, the perspective of evaluation has changed, so the value needs to be negated.
-        self._parent.update_recursive(-leaf_value if negate else leaf_value, negate)
+        self._parent.update_recursive(-leaf_value if negate else leaf_value, negate, min_max_stats)
 
     def is_leaf(self) -> bool:
         """
@@ -184,6 +190,14 @@ class MCTS(object):
         )  # 0.3  # for chess, 0.03 for Go and 0.15 for shogi.
         self._root_noise_weight = self._cfg.get('root_noise_weight', 0.25)
 
+        # MuZero-style min-max Q-normalization (see ptree_mz.compute_ucb_score). When enabled,
+        # the value term of the UCB score is rescaled to [0, 1] with the min/max Q observed in
+        # the current search tree, and unvisited children start from the parent's mean Q instead
+        # of 0. Raw Q (the default) is only calibrated for returns in [-1, 1] as in board games.
+        self._use_minmax_qnorm = self._cfg.get('use_minmax_qnorm', False)
+        print(f"[ptree_az MCTS] min-max Q-normalization: {'ENABLED' if self._use_minmax_qnorm else 'DISABLED'}")
+        self._min_max_stats = MinMaxStats()
+
         self.simulate_env = simulate_env
 
     def get_next_action(
@@ -219,6 +233,9 @@ class MCTS(object):
         # Add Dirichlet noise to the root node's prior probabilities to encourage exploration.
         if sample:
             self._add_exploration_noise(root)
+
+        # Fresh normalization statistics for this search tree.
+        self._min_max_stats = MinMaxStats()
 
         # Perform MCTS search for a fixed number of iterations.
         for n in range(self._num_simulations):
@@ -262,6 +279,141 @@ class MCTS(object):
 
         # Return the selected action and the output probability of each action.
         return action, action_probs
+
+    def get_next_actions_batch(
+            self,
+            state_configs: List[Dict[str, Any]],
+            policy_value_func_batch: Callable,
+            temperature: float = 1.0,
+            sample: bool = True,
+            simulate_env_list: List[Type[BaseEnv]] = None,
+    ) -> List[Tuple[int, List[float], Node]]:
+        """
+        Overview:
+            Batch counterpart of ``get_next_action`` with the same API as the ctree
+            ``MCTS.get_next_actions_batch``: one independent search tree per environment,
+            with the policy-value network evaluated in a single batched call across
+            environments at root expansion and at each simulation's leaf expansion.
+            Leaf evaluation and backup follow the same semantics as ``_simulate``.
+        Arguments:
+            - state_configs (:obj:`List[Dict]`): Per-env reset config with ``start_player_index`` and ``init_state``.
+            - policy_value_func_batch (:obj:`Function`): Callable mapping a list of envs to a list of \
+                (action_probs_dict, value) tuples via one batched network forward.
+            - temperature (:obj:`Float`): The exploration temperature applied to root visit counts.
+            - sample (:obj:`Bool`): Whether to sample the action from the visit distribution or take the argmax.
+            - simulate_env_list (:obj:`List`): One simulation env per entry in ``state_configs``.
+        Returns:
+            - results (:obj:`List[Tuple[int, List[float], Node]]`): Per-env (action, action_probs, root) tuples.
+        """
+        batch_size = len(state_configs)
+
+        def _reset_to_root(index: int) -> None:
+            simulate_env_list[index].reset(
+                start_player_index=state_configs[index].get('start_player_index', 0),
+                init_state=state_configs[index].get('init_state', None),
+            )
+
+        def _expand_with_probs(node: Node, env: Type[BaseEnv], action_probs_dict: Dict[int, float]) -> None:
+            # set: O(1) membership (a list scan is O(n_actions), x49 slower under angled 2520 actions)
+            legal_actions = set(env.legal_actions)
+            for action, prior_p in action_probs_dict.items():
+                if action in legal_actions:
+                    node.children[action] = Node(parent=node, prior_p=prior_p)
+
+        # Expand all root nodes with a single batched network call.
+        roots = [Node() for _ in range(batch_size)]
+        # Fresh normalization statistics, one per search tree.
+        min_max_stats_list = [MinMaxStats() for _ in range(batch_size)]
+        for i in range(batch_size):
+            _reset_to_root(i)
+        root_results = policy_value_func_batch(list(simulate_env_list[:batch_size]))
+        for i in range(batch_size):
+            _expand_with_probs(roots[i], simulate_env_list[i], root_results[i][0])
+            if sample:
+                self._add_exploration_noise(roots[i])
+
+        for n in range(self._num_simulations):
+            # Phase 1: traverse every tree from its root to a leaf without any network call.
+            leaves = []
+            for i in range(batch_size):
+                _reset_to_root(i)
+                simulate_env_list[i].battle_mode = simulate_env_list[i].battle_mode_in_simulation_env
+                # _select_child reads self._min_max_stats, so point it at this tree's statistics.
+                self._min_max_stats = min_max_stats_list[i]
+                node = roots[i]
+                while not node.is_leaf():
+                    action, node = self._select_child(node, simulate_env_list[i])
+                    if action is None:
+                        break
+                    simulate_env_list[i].step(action)
+                result = simulate_env_list[i].get_done_winner()
+                if len(result) == 2:
+                    done, winner = result
+                    eval_return_current_player = None
+                else:
+                    done, winner, _, eval_return_current_player = result
+                # net_value placeholder (last slot) is filled in Phase 2 for unfinished leaves.
+                leaves.append([node, done, winner, eval_return_current_player, None])
+
+            # Phase 2: expand all unfinished leaves with a single batched network call.
+            unfinished = [i for i in range(batch_size) if not leaves[i][1]]
+            if len(unfinished) > 0:
+                expand_results = policy_value_func_batch([simulate_env_list[i] for i in unfinished])
+                for idx, i in enumerate(unfinished):
+                    action_probs_dict, net_value = expand_results[idx]
+                    _expand_with_probs(leaves[i][0], simulate_env_list[i], action_probs_dict)
+                    leaves[i][4] = net_value
+
+            # Phase 3: compute leaf values and backup, mirroring ``_simulate`` exactly.
+            for i in range(batch_size):
+                node, done, winner, eval_return_current_player, net_value = leaves[i]
+                simulate_env = simulate_env_list[i]
+                if not done:
+                    leaf_value = net_value
+                else:
+                    if hasattr(simulate_env, 'non_zero_sum') and simulate_env.non_zero_sum:
+                        # NOTE: for single-player game and non_zero_sum two-player game, the terminal
+                        # value is the real return accumulated in the simulation since the root reset.
+                        leaf_value = eval_return_current_player
+                    else:
+                        if simulate_env.battle_mode_in_simulation_env == 'self_play_mode':
+                            if winner == -1:
+                                leaf_value = 0
+                            else:
+                                leaf_value = 1 if simulate_env.current_player == winner else -1
+                        elif simulate_env.battle_mode_in_simulation_env == 'play_with_bot_mode':
+                            if winner == -1:
+                                leaf_value = 0
+                            elif winner == 1:
+                                leaf_value = 1
+                            elif winner == 2:
+                                leaf_value = -1
+
+                if simulate_env.battle_mode_in_simulation_env in ['play_with_bot_mode', 'single_player_mode']:
+                    node.update_recursive(leaf_value, negate=False, min_max_stats=min_max_stats_list[i])
+                elif simulate_env.battle_mode_in_simulation_env == 'self_play_mode':
+                    node.update_recursive(-leaf_value, negate=True, min_max_stats=min_max_stats_list[i])
+
+        # Convert root visit counts to action distributions and select the actions.
+        results = []
+        for i in range(batch_size):
+            action_visits = []
+            for action in range(simulate_env_list[i].action_space.n):
+                if action in roots[i].children:
+                    action_visits.append((action, roots[i].children[action].visit_count))
+                else:
+                    action_visits.append((action, 0))
+            actions, visits = zip(*action_visits)
+            visits_t = torch.as_tensor(visits, dtype=torch.float32)
+            visits_t = torch.pow(visits_t, 1 / temperature)
+            action_probs = (visits_t / visits_t.sum()).numpy()
+            if sample:
+                action = np.random.choice(actions, p=action_probs)
+            else:
+                action = actions[np.argmax(action_probs)]
+            results.append((int(action), action_probs, roots[i]))
+
+        return results
 
     def _simulate(self, node: Node, simulate_env: Type[BaseEnv], policy_forward_fn: Callable) -> None:
         """
@@ -326,7 +478,7 @@ class MCTS(object):
 
         # Update value and visit count of nodes in this traversal.
         if simulate_env.battle_mode_in_simulation_env in ['play_with_bot_mode', 'single_player_mode']:
-            node.update_recursive(leaf_value, negate=False)
+            node.update_recursive(leaf_value, negate=False, min_max_stats=self._min_max_stats)
         elif simulate_env.battle_mode_in_simulation_env == 'self_play_mode':
             # NOTE: e.g.
             #       to_play: 1  ---------->  2  ---------->  1  ----------> 2
@@ -336,7 +488,7 @@ class MCTS(object):
             # leaf_value is calculated from the perspective of player 1, leaf_value = value_func(s3),
             # but node.value should be the value of E[q(s2, action)], i.e. calculated from the perspective of player 2.
             # thus we add the negative when call update_recursive().
-            node.update_recursive(-leaf_value, negate=True)
+            node.update_recursive(-leaf_value, negate=True, min_max_stats=self._min_max_stats)
 
     def _select_child(self, node: Node, simulate_env: Type[BaseEnv]) -> Tuple[Union[int, float], Node]:
         """
@@ -351,13 +503,17 @@ class MCTS(object):
         action = None
         child = None
         best_score = -9999999
+        # SPEED (results identical): ``legal_actions`` is a property that recomputes the full prune
+        # mask on EVERY access, and it was read once PER CHILD; the env state does not change inside
+        # this loop, so compute it once and use a set for O(1) membership.
+        legal_actions = set(simulate_env.legal_actions)
         # Iterate over each child of the current node.
         for action_tmp, child_tmp in node.children.items():
             """
             Check if the action is present in the list of legal actions for the current environment.
             This check is relevant only when the agent is training in "play_with_bot_mode" and the bot's actions involve strong randomness.
             """
-            if action_tmp in simulate_env.legal_actions:
+            if action_tmp in legal_actions:
                 score = self._ucb_score(node, child_tmp)
                 # Check if the score of the current child is higher than the best score so far.
                 if score > best_score:
@@ -385,11 +541,13 @@ class MCTS(object):
         # dictionary and the value of the leaf node.
         action_probs_dict, leaf_value = policy_forward_fn(simulate_env)
 
+        # SPEED (results identical): compute the legal set once, not once per action.
+        legal_actions = set(simulate_env.legal_actions)
         # Traverse the action probability dictionary.
         for action, prior_p in action_probs_dict.items():
             # If the action is in the legal action list of the current environment, add the action as a child node of
             # the current node.
-            if action in simulate_env.legal_actions:
+            if action in legal_actions:
                 node.children[action] = Node(parent=node, prior_p=prior_p)
         # Return the value of the leaf node.
         return leaf_value
@@ -418,7 +576,19 @@ class MCTS(object):
 
         # Compute the UCB score by combining the prior score and value score.
         prior_score = pb_c * child.prior_p
-        value_score = child.value
+        if self._use_minmax_qnorm:
+            # MuZero-style value term (mirrors ptree_mz.compute_ucb_score): unvisited children
+            # start from the parent's mean Q instead of 0, and Q is rescaled to [0, 1] with the
+            # min/max observed in this search tree, so that pb_c_init keeps its intended
+            # exploration strength for environments whose returns are not in [-1, 1].
+            value_score = parent.value if child.visit_count == 0 else child.value
+            value_score = self._min_max_stats.normalize(value_score)
+            if value_score < 0:
+                value_score = 0
+            if value_score > 1:
+                value_score = 1
+        else:
+            value_score = child.value
         return prior_score + value_score
 
     def _add_exploration_noise(self, node: Node) -> None:
